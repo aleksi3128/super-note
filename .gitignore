@@ -1,0 +1,12 @@
+# macOS
+.DS_Store
+
+# Xcode : réglages propres à chaque utilisateur et produits de compilation
+xcuserdata/
+*.xcuserstate
+DerivedData/
+build/
+
+# Swift Package Manager (Deployer)
+.build/
+.swiftpm/
