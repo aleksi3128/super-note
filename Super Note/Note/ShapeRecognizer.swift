@@ -1,333 +1,942 @@
 import PencilKit
-import UIKit
 
 /// Formes parfaites : un trait qu'on termine en gardant le crayon immobile
-/// devient une ligne, une ligne brisée (flèche…), un triangle, un rectangle,
-/// un quadrilatère, une ellipse ou un cercle.
+/// est remplacé par la forme nette qu'il représente.
+///
+/// Le tracé est rééchantillonné, ses coins francs sont repérés, puis
+/// plusieurs modèles sont ajustés (polygone, ellipse, arc, parabole, courbe
+/// de Bézier) : on garde le plus fidèle. Un carré ne devient donc pas un
+/// cercle : ses côtés droits et ses coins collent bien mieux au polygone.
 nonisolated enum ShapeRecognizer {
+    private typealias G = ShapeGeometry
+
     enum Shape: Equatable {
-        case line
-        case polyline
-        case triangle
-        case rectangle
-        case quadrilateral
-        case polygon
-        case ellipse
-        case circle
+        case line, arrow, arrowhead, polyline, arc, parabola, curve, path
+        case triangle, rightTriangle, isoscelesTriangle, equilateralTriangle
+        case square, rectangle, diamond, parallelogram, trapezoid, quadrilateral
+        case pentagon, hexagon, star
+        case circle, ellipse, semicircle, closedPath, closedCurve
+        case sinusoid, cubic, squareRoot, power, exponential, logarithm, hyperbola
+
+        /// Nom d'un graphe de fonction (« Parabole » pour x², etc.).
+        init(_ curve: FunctionCurve) {
+            switch curve.family {
+            case .sinusoid: self = .sinusoid
+            case .exponential: self = .exponential
+            case .logarithm: self = .logarithm
+            case .hyperbola: self = .hyperbola
+            case .power:
+                switch curve.rate {
+                case 2: self = .parabola
+                case 3: self = .cubic
+                case 0.5: self = .squareRoot
+                default: self = .power
+                }
+            }
+        }
 
         var title: String {
             switch self {
             case .line: "Ligne"
+            case .arrow: "Flèche"
+            case .arrowhead: "Pointe de flèche"
             case .polyline: "Ligne brisée"
+            case .arc: "Arc"
+            case .parabola: "Parabole"
+            case .curve: "Courbe"
+            case .path: "Tracé"
             case .triangle: "Triangle"
+            case .rightTriangle: "Triangle rectangle"
+            case .isoscelesTriangle: "Triangle isocèle"
+            case .equilateralTriangle: "Triangle équilatéral"
+            case .square: "Carré"
             case .rectangle: "Rectangle"
+            case .diamond: "Losange"
+            case .parallelogram: "Parallélogramme"
+            case .trapezoid: "Trapèze"
             case .quadrilateral: "Quadrilatère"
-            case .polygon: "Polygone"
-            case .ellipse: "Ellipse"
+            case .pentagon: "Pentagone"
+            case .hexagon: "Hexagone"
+            case .star: "Étoile"
             case .circle: "Cercle"
+            case .ellipse: "Ellipse"
+            case .semicircle: "Demi-cercle"
+            case .closedPath: "Forme"
+            case .closedCurve: "Courbe fermée"
+            case .sinusoid: "Sinusoïde"
+            case .cubic: "Cubique"
+            case .squareRoot: "Racine carrée"
+            case .power: "Fonction puissance"
+            case .exponential: "Exponentielle"
+            case .logarithm: "Logarithme"
+            case .hyperbola: "Hyperbole"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .line: "line.diagonal"
+            case .arrow, .arrowhead: "arrow.up.right"
+            case .polyline: "point.3.connected.trianglepath.dotted"
+            case .arc, .parabola, .curve, .path: "point.topleft.down.to.point.bottomright.curvepath"
+            case .triangle, .rightTriangle, .isoscelesTriangle, .equilateralTriangle: "triangle"
+            case .square: "square"
+            case .rectangle: "rectangle"
+            case .diamond: "diamond"
+            case .parallelogram, .trapezoid, .quadrilateral: "parallelogram"
+            case .pentagon: "pentagon"
+            case .hexagon: "hexagon"
+            case .star: "star"
+            case .circle: "circle"
+            case .ellipse: "oval"
+            case .semicircle: "circle.bottomhalf.filled"
+            case .closedPath, .closedCurve: "scribble.variable"
+            case .sinusoid: "waveform.path"
+            case .cubic, .squareRoot, .power, .exponential, .logarithm, .hyperbola: "function"
             }
         }
     }
 
-    /// Le trait redessiné en forme nette, ou nil s'il ne ressemble à aucune forme.
-    static func recognize(_ stroke: PKStroke) -> (shape: Shape, stroke: PKStroke)? {
+    /// Contour de la forme : points rapprochés, et indices des angles vifs.
+    struct Outline {
+        var points: [CGPoint]
+        var corners: Set<Int>
+        /// Graphe de fonction dont le contour est le tracé (paramètres modifiables).
+        var function: FunctionCurve?
+
+        init(start: CGPoint) {
+            points = [start]
+            corners = [0]
+        }
+
+        mutating func markCorner() { corners.insert(points.count - 1) }
+
+        /// Segment jusqu'à `end` (pas ≈ 2 pt), terminé par un angle vif.
+        mutating func line(to end: CGPoint) {
+            guard let start = points.last else { return }
+            let steps = max(1, Int(G.distance(start, end) / 2))
+            for step in 1...steps {
+                let t = CGFloat(step) / CGFloat(steps)
+                points.append(CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t))
+            }
+            markCorner()
+        }
+
+        /// Courbe dont le premier point prolonge le contour.
+        mutating func append(curve: [CGPoint]) {
+            guard let first = curve.first else { return }
+            if let last = points.last, G.distance(last, first) > 0.5 { line(to: first) }
+            points.append(contentsOf: curve.dropFirst())
+        }
+
+        static func polygon(_ vertices: [CGPoint], closed: Bool) -> Outline {
+            var outline = Outline(start: vertices[0])
+            for vertex in vertices.dropFirst() { outline.line(to: vertex) }
+            if closed { outline.line(to: vertices[0]) }
+            return outline
+        }
+
+        static func curve(_ points: [CGPoint]) -> Outline {
+            var outline = Outline(start: points[0])
+            outline.points.append(contentsOf: points.dropFirst())
+            outline.markCorner()
+            return outline
+        }
+
+        static func graph(_ function: FunctionCurve) -> Outline? {
+            let points = function.points()
+            guard points.count >= 2 else { return nil }
+            var outline = curve(points)
+            outline.function = function
+            return outline
+        }
+    }
+
+    /// Échelle du tracé : les tolérances suivent sa taille.
+    struct Scale {
+        var diagonal: CGFloat
+        var spacing: CGFloat
+
+        /// Demi-fenêtre (en points du tracé) pour mesurer les angles.
+        var window: Int { max(2, Int((max(diagonal * 0.07, 6) / spacing).rounded())) }
+    }
+
+    // MARK: - Reconnaissance
+
+    struct Recognition {
+        var shape: Shape
+        var stroke: PKStroke
+        /// Graphe de fonction reconnu (ses paramètres restent modifiables).
+        var function: FunctionCurve?
+    }
+
+    /// Le trait redessiné en forme nette, ou nil s'il ne ressemble à aucune
+    /// forme. `nearby` : traits voisins (une pointe de flèche s'y accroche).
+    static func recognize(_ stroke: PKStroke, nearby: [PKStroke] = []) -> Recognition? {
         let raw = stroke.path.map { $0.location.applying(stroke.transform) }
-        let points = thinned(raw, minDistance: 1.5)
-        guard points.count >= 3, let first = points.first, let last = points.last else { return nil }
-        let box = boundingBox(points)
-        let diagonal = hypot(box.width, box.height)
-        guard diagonal >= 16 else { return nil }
-        let length = pathLength(points)
-        let isClosed = distance(first, last) < max(diagonal * 0.22, 14) && length > diagonal * 1.6
-
-        let result: (Shape, [CGPoint])?
-        if isClosed {
-            result = closedShape(points, diagonal: diagonal)
-        } else {
-            result = openShape(points, diagonal: diagonal)
-        }
-        guard let (shape, outline) = result, outline.count >= 2 else { return nil }
-        return (shape, makeStroke(like: stroke, through: outline))
+        let others = nearby.map { other in other.path.map { $0.location.applying(other.transform) } }
+        guard let (shape, outline) = recognize(points: raw, nearby: others) else { return nil }
+        return Recognition(shape: shape, stroke: makeStroke(like: stroke, along: outline), function: outline.function)
     }
 
-    // MARK: - Formes ouvertes
-
-    private static func openShape(_ points: [CGPoint], diagonal: CGFloat) -> (Shape, [CGPoint])? {
-        guard let a = points.first, let b = points.last else { return nil }
-        let chord = distance(a, b)
-        let deviation = points.map { distanceToSegment($0, a, b) }.max() ?? 0
-        if chord > 12, deviation < max(chord * 0.07, 4) {
-            return (.line, sampled(polyline: [a, snappedEnd(from: a, to: b)], closed: false))
-        }
-        let simplified = rdp(points, epsilon: diagonal * 0.07)
-        guard (3...6).contains(simplified.count) else { return nil }
-        let error = meanDistance(points, toPolyline: simplified, closed: false) / diagonal
-        guard error < 0.035 else { return nil }
-        return (.polyline, sampled(polyline: simplified, closed: false))
+    /// Le trait d'une courbe redessiné après modification de ses paramètres :
+    /// même encre, même épaisseur, même transformation (la courbe est
+    /// exprimée dans le repère du tracé).
+    static func redrawn(_ stroke: PKStroke, as function: FunctionCurve, creationDate: Date = .now) -> PKStroke? {
+        guard let outline = Outline.graph(function) else { return nil }
+        let points = strokePoints(like: stroke, along: outline, sizeScale: 1)
+        let path = PKStrokePath(controlPoints: points, creationDate: creationDate)
+        return PKStroke(ink: stroke.ink, path: path, transform: stroke.transform, mask: nil)
     }
 
-    // MARK: - Formes fermées
-
-    private static func closedShape(_ points: [CGPoint], diagonal: CGFloat) -> (Shape, [CGPoint])? {
-        var corners = rdp(points, epsilon: diagonal * 0.08)
-        if corners.count > 2, let f = corners.first, let l = corners.last, distance(f, l) < diagonal * 0.22 {
-            corners.removeLast()
+    static func recognize(points raw: [CGPoint], nearby: [[CGPoint]] = []) -> (Shape, Outline)? {
+        let points = withoutPause(raw)
+        guard points.count >= 3 else { return nil }
+        let diagonal = G.diagonal(points)
+        guard diagonal >= 12 else { return nil }
+        let spacing = min(max(G.length(points) / 240, 0.75), 4)
+        let samples = G.resampled(points, spacing: spacing)
+        guard samples.count >= 6 else { return nil }
+        let scale = Scale(diagonal: diagonal, spacing: spacing)
+        if let loop = closedLoop(samples, scale), let result = closedShape(loop, scale) {
+            return result
         }
-        corners = removingFlatCorners(corners)
-        let polygonError = corners.count >= 3
-            ? meanDistance(points, toPolyline: corners, closed: true) / diagonal
-            : .infinity
-        let ellipse = fitEllipse(points)
-
-        if (3...4).contains(corners.count), polygonError < 0.04 {
-            if corners.count == 3 {
-                return (.triangle, sampled(polyline: corners, closed: true))
-            }
-            if isRoughlyRectangular(corners) {
-                return (.rectangle, sampled(polyline: rectangle(around: corners), closed: true))
-            }
-            return (.quadrilateral, sampled(polyline: corners, closed: true))
-        }
-        if let ellipse, ellipse.error < 0.13 {
-            return ellipse.isCircle ? (.circle, ellipse.outline) : (.ellipse, ellipse.outline)
-        }
-        if (5...6).contains(corners.count), polygonError < 0.03 {
-            return (.polygon, sampled(polyline: corners, closed: true))
-        }
-        return nil
+        return openShape(dehooked(samples, scale), nearby: nearby, scale)
     }
 
-    private static func removingFlatCorners(_ corners: [CGPoint]) -> [CGPoint] {
-        var result = corners
-        var changed = true
-        while changed && result.count > 3 {
-            changed = false
-            for index in result.indices {
-                let previous = result[(index + result.count - 1) % result.count]
-                let next = result[(index + 1) % result.count]
-                if turnAngle(previous, result[index], next) < .pi / 9 {
-                    result.remove(at: index)
-                    changed = true
-                    break
-                }
-            }
+    /// Retire les points où le crayon reste posé à la fin du trait.
+    private static func withoutPause(_ raw: [CGPoint]) -> [CGPoint] {
+        var points: [CGPoint] = []
+        for p in raw where points.last.map({ G.distance($0, p) >= 0.5 }) ?? true { points.append(p) }
+        // Le crayon reste dans un rayon de 3 pt pendant l'appui (HoldDetector) :
+        // tout ce paquet de points final n'en fait qu'un.
+        guard let last = points.last,
+              let moving = points.lastIndex(where: { G.distance($0, last) > 3.5 }) else { return points }
+        return Array(points[...moving]) + [last]
+    }
+
+    /// Retire les petits crochets aux extrémités (pose et levée du crayon).
+    private static func dehooked(_ p: [CGPoint], _ scale: Scale) -> [CGPoint] {
+        let m = max(2, Int((min(max(scale.diagonal * 0.03, 3), 8) / scale.spacing).rounded()))
+        guard p.count > 6 * m else { return p }
+        var result = p
+        let n = result.count
+        if G.turnAngle(result[n - 1 - 3 * m], result[n - 1 - m], result[n - 1]) > .pi / 3.5 {
+            result.removeLast(m)
+        }
+        if G.turnAngle(result[0], result[m], result[3 * m]) > .pi / 3.5 {
+            result.removeFirst(m)
         }
         return result
     }
 
-    private static func isRoughlyRectangular(_ corners: [CGPoint]) -> Bool {
-        corners.indices.allSatisfy { index in
-            let previous = corners[(index + 3) % 4]
-            let next = corners[(index + 1) % 4]
-            let angle = turnAngle(previous, corners[index], next)
-            return abs(angle - .pi / 2) < .pi / 9
+    // MARK: - Formes fermées
+
+    /// Le contour fermé (points régulièrement espacés, sans répéter le
+    /// premier), si le trait revient à son point de départ. Un dépassement
+    /// en fin de trait est coupé.
+    private static func closedLoop(_ p: [CGPoint], _ scale: Scale) -> [CGPoint]? {
+        let n = p.count
+        let head = max(1, n / 5), tail = n * 3 / 4
+        var best = (i: 0, j: n - 1, d: CGFloat.infinity)
+        for i in 0..<head {
+            for j in tail..<n {
+                let d = G.distance(p[i], p[j])
+                if d < best.d { best = (i, j, d) }
+            }
         }
+        guard best.d < max(scale.diagonal * 0.3, 8) else { return nil }
+        let loop = Array(p[best.i...best.j])
+        let diagonal = G.diagonal(loop)
+        guard G.length(loop) > diagonal * 1.7 else { return nil }
+        var closed = G.resampled(loop + [loop[0]], spacing: scale.spacing)
+        if let first = closed.first, let last = closed.last, G.distance(first, last) < scale.spacing * 0.6 {
+            closed.removeLast()
+        }
+        return closed.count >= 12 ? closed : nil
     }
 
-    /// Rectangle orienté selon le plus long côté (aligné sur la page s'il en est proche).
-    private static func rectangle(around corners: [CGPoint]) -> [CGPoint] {
-        var longest = (angle: CGFloat(0), length: CGFloat(0))
-        for index in corners.indices {
-            let a = corners[index], b = corners[(index + 1) % corners.count]
-            let length = distance(a, b)
-            if length > longest.length { longest = (atan2(b.y - a.y, b.x - a.x), length) }
+    private static func closedShape(_ loop: [CGPoint], _ scale: Scale) -> (Shape, Outline)? {
+        let diagonal = G.diagonal(loop)
+        let k = scale.window
+        let corners = G.corners(loop, cyclic: true, window: k)
+        let ellipse = G.fitEllipse(loop)
+        let ellipseError = ellipse.map { e in meanDistance(loop) { e.distance(to: $0) } / diagonal } ?? .infinity
+        let polygon = fitPolygon(loop, corners: corners, window: k, diagonal: diagonal)
+
+        if let polygon, polygon.error < 0.035, polygon.error < ellipseError * 0.85 {
+            let (shape, vertices) = regularizedPolygon(polygon.vertices)
+            return (shape, Outline.polygon(vertices, closed: true))
         }
-        let angle = snappedAngle(longest.angle, tolerance: .pi / 18)
-        let u = CGPoint(x: cos(angle), y: sin(angle))
-        let v = CGPoint(x: -sin(angle), y: cos(angle))
-        let us = corners.map { $0.x * u.x + $0.y * u.y }
-        let vs = corners.map { $0.x * v.x + $0.y * v.y }
-        let (u0, u1, v0, v1) = (us.min() ?? 0, us.max() ?? 0, vs.min() ?? 0, vs.max() ?? 0)
-        func point(_ pu: CGFloat, _ pv: CGFloat) -> CGPoint {
-            CGPoint(x: u.x * pu + v.x * pv, y: u.y * pu + v.y * pv)
+        // Segments et arcs (demi-cercle…) : à préférer à l'ellipse s'ils
+        // suivent nettement mieux le tracé.
+        if let composite = closedComposite(loop, corners: corners, window: k, diagonal: diagonal) {
+            let error = meanDistance(loop) { p in composite.1.points.map { G.distance($0, p) }.min() ?? .infinity } / diagonal
+            if error < 0.018, error < ellipseError * 0.85 { return composite }
         }
-        return [point(u0, v0), point(u1, v0), point(u1, v1), point(u0, v1)]
+        if let ellipse, ellipseError < 0.03 {
+            return ellipseShape(ellipse, start: loop[0])
+        }
+        // Tracé fermé lisse (une bulle, un nuage…), sans boucles ni zigzags.
+        guard diagonal >= 24, corners.count <= 6,
+              G.totalTurning(loop, step: k, cyclic: true) < 4 * .pi,
+              let outline = smoothCurve(loop, corners: sharpCorners(loop, corners: corners, window: k, cyclic: true),
+                                        closed: true, diagonal: diagonal, maxPieces: 9)
+        else { return nil }
+        return (.closedCurve, outline)
     }
 
-    private struct EllipseFit {
+    private static func ellipseShape(_ fit: ShapeGeometry.Ellipse, start: CGPoint) -> (Shape, Outline) {
+        var ellipse = fit
+        if min(ellipse.a, ellipse.b) / max(ellipse.a, ellipse.b) > 0.8 {
+            let radius = (ellipse.a + ellipse.b) / 2
+            ellipse.a = radius
+            ellipse.b = radius
+            return (.circle, Outline.curve(ellipse.points(startingNear: start)))
+        }
+        ellipse.angle = G.snappedAngle(ellipse.angle, tolerance: .pi / 22)
+        return (.ellipse, Outline.curve(ellipse.points(startingNear: start)))
+    }
+
+    struct PolygonFit {
+        var vertices: [CGPoint]
         var error: CGFloat
-        var isCircle: Bool
-        var outline: [CGPoint]
     }
 
-    /// Ellipse orientée (analyse en composantes principales des points).
-    private static func fitEllipse(_ points: [CGPoint]) -> EllipseFit? {
-        let count = CGFloat(points.count)
-        let mean = CGPoint(x: points.map(\.x).reduce(0, +) / count, y: points.map(\.y).reduce(0, +) / count)
-        var cxx: CGFloat = 0, cyy: CGFloat = 0, cxy: CGFloat = 0
-        for p in points {
-            let dx = p.x - mean.x, dy = p.y - mean.y
-            cxx += dx * dx
-            cyy += dy * dy
-            cxy += dx * dy
+    /// Polygone aux côtés droits passant par les coins du tracé. Les sommets
+    /// sont les intersections des côtés : un coin arrondi redevient vif.
+    static func fitPolygon(_ loop: [CGPoint], corners: [Int], window k: Int, diagonal: CGFloat) -> PolygonFit? {
+        var cs = corners
+        let n = loop.count
+        guard (3...12).contains(cs.count) else { return nil }
+        var splits = 0
+        func edge(_ i: Int) -> [CGPoint] {
+            let start = cs[i], span = (cs[(i + 1) % cs.count] - start + n) % n
+            return (0...span).map { loop[(start + $0) % n] }
         }
-        let angle = snappedAngle(0.5 * atan2(2 * cxy, cxx - cyy), tolerance: .pi / 22)
-        let u = CGPoint(x: cos(angle), y: sin(angle))
-        let v = CGPoint(x: -sin(angle), y: cos(angle))
-        let us = points.map { ($0.x - mean.x) * u.x + ($0.y - mean.y) * u.y }
-        let vs = points.map { ($0.x - mean.x) * v.x + ($0.y - mean.y) * v.y }
-        guard let u0 = us.min(), let u1 = us.max(), let v0 = vs.min(), let v1 = vs.max() else { return nil }
-        var a = (u1 - u0) / 2, b = (v1 - v0) / 2
-        guard a > 4, b > 4 else { return nil }
-        let center = CGPoint(
-            x: mean.x + u.x * (u0 + u1) / 2 + v.x * (v0 + v1) / 2,
-            y: mean.y + u.y * (u0 + u1) / 2 + v.y * (v0 + v1) / 2
+        /// Un coin très ouvert (quadrilatère quelconque) a pu échapper à la
+        /// détection : on coupe le côté là où il s'écarte le plus de sa corde.
+        /// Seulement vers un quadrilatère, pour ne pas facetter un cercle.
+        func split(_ i: Int) -> Bool {
+            let points = edge(i)
+            guard splits < 2, cs.count <= 3, let first = points.first, let last = points.last,
+                  let far = points.indices.max(by: {
+                      G.distanceToSegment(points[$0], first, last) < G.distanceToSegment(points[$1], first, last)
+                  }),
+                  G.distanceToSegment(points[far], first, last) > diagonal * 0.03,
+                  far > k, far < points.count - 1 - k else { return false }
+            splits += 1
+            cs.append((cs[i] + far) % n)
+            cs.sort()
+            return true
+        }
+        attempt: while true {
+            var lines: [ShapeGeometry.Line] = []
+            while true {
+                guard cs.count >= 3 else { return nil }
+                lines = []
+                for i in cs.indices {
+                    guard let line = straightLine(through: edge(i), window: k, diagonal: diagonal) else {
+                        if split(i) { continue attempt }
+                        return nil
+                    }
+                    lines.append(line)
+                }
+                // Deux côtés presque alignés n'en font qu'un.
+                var weakest: (index: Int, angle: CGFloat)?
+                for i in cs.indices {
+                    let previous = lines[(i + cs.count - 1) % cs.count].direction
+                    let turn = acos(min(max(G.dot(previous, lines[i].direction), -1), 1))
+                    if turn < weakest?.angle ?? .infinity { weakest = (i, turn) }
+                }
+                guard let weakest, weakest.angle < .pi / 8 else { break }
+                cs.remove(at: weakest.index)
+            }
+            guard cs.count <= 6 else { return nil }
+            var vertices: [CGPoint] = []
+            var valid = true
+            for i in cs.indices {
+                let previous = lines[(i + cs.count - 1) % cs.count]
+                guard let vertex = previous.intersection(with: lines[i]),
+                      G.distance(vertex, loop[cs[i]]) < diagonal * 0.2 else { valid = false; break }
+                vertices.append(vertex)
+            }
+            if valid {
+                for i in vertices.indices {
+                    let previous = vertices[(i + cs.count - 1) % cs.count], next = vertices[(i + 1) % cs.count]
+                    if !isSharp(vertices[i], between: previous, next, points: loop, diagonal: diagonal) { valid = false }
+                }
+            }
+            if !valid {
+                // Le côté le moins droit cache peut-être un coin.
+                let bendiest = cs.indices.max { a, b in
+                    func bend(_ i: Int) -> CGFloat {
+                        let points = edge(i)
+                        guard let first = points.first, let last = points.last else { return 0 }
+                        let worst = points.map { G.distanceToSegment($0, first, last) }.max() ?? 0
+                        return worst / max(G.distance(first, last), 1)
+                    }
+                    return bend(a) < bend(b)
+                }
+                if let bendiest, split(bendiest) { continue attempt }
+                return nil
+            }
+            let error = G.meanDistance(loop, toPolyline: vertices, closed: true) / diagonal
+            return PolygonFit(vertices: vertices, error: error)
+        }
+    }
+
+    /// Un sommet est un vrai coin si le tracé passe près de lui. Un virage
+    /// arrondi (sommet d'une parabole, cercle découpé en hexagone) en reste
+    /// loin, relativement à la longueur des côtés ; un coin dessiné vite,
+    /// même un peu arrondi, non. Un coin aigu arrondi s'écarte davantage de
+    /// son sommet : la tolérance grandit quand l'angle se referme.
+    private static func isSharp(_ vertex: CGPoint, between previous: CGPoint, _ next: CGPoint, points: [CGPoint], diagonal: CGFloat) -> Bool {
+        let gap = points.map { G.distance($0, vertex) }.min() ?? .infinity
+        let a = G.sub(previous, vertex), b = G.sub(next, vertex)
+        let sides = sqrt(G.norm(a) * G.norm(b))
+        let opening = acos(min(max(G.dot(G.unit(a), G.unit(b)), -1), 1))
+        return gap <= (sides * 0.07 + diagonal * 0.005 + 0.5) / max(sin(opening / 2), 0.2)
+    }
+
+    /// Droite d'un côté, si ses points (hors des coins) sont alignés.
+    private static func straightLine(through edge: [CGPoint], window k: Int, diagonal: CGFloat) -> ShapeGeometry.Line? {
+        guard edge.count >= 3, let first = edge.first, let last = edge.last else { return nil }
+        let margin = min(max(k / 2, edge.count / 6), (edge.count - 2) / 2)
+        let inner = Array(edge[margin...(edge.count - 1 - margin)])
+        guard let line = G.fitLine(inner.count >= 2 ? inner : edge) else { return nil }
+        let deviation = inner.map(line.distance).max() ?? 0
+        return deviation <= G.distance(first, last) * 0.06 + diagonal * 0.012 ? line : nil
+    }
+
+    /// Forme fermée faite de segments et d'arcs (demi-cercle, secteur…).
+    private static func closedComposite(_ loop: [CGPoint], corners: [Int], window k: Int, diagonal: CGFloat) -> (Shape, Outline)? {
+        guard (1...6).contains(corners.count) else { return nil }
+        let n = loop.count
+        var pieces: [[CGPoint]] = []
+        for i in corners.indices {
+            let start = corners[i], end = corners[(i + 1) % corners.count]
+            let span = corners.count == 1 ? n : (end - start + n) % n
+            pieces.append((0...span).map { loop[(start + $0) % n] })
+        }
+        let kinds = pieces.map { classify($0, window: k, diagonal: diagonal) }
+        // Au moins un segment droit : un cercle bancal n'est pas une suite d'arcs.
+        guard kinds.allSatisfy({ $0 != .curve }), kinds.contains(where: \.isArc),
+              kinds.contains(where: \.isLine) else { return nil }
+        // De vrais arcs, pas deux côtés droits dont le coin a échappé.
+        for kind in kinds {
+            if case .arc(let sweep) = kind, abs(sweep) < .pi * 0.28 { return nil }
+        }
+
+        var vertices = corners.map { loop[$0] }
+        for i in corners.indices {
+            let before = (i + corners.count - 1) % corners.count
+            if case .line(let a) = kinds[before], case .line(let b) = kinds[i], let v = a.intersection(with: b) {
+                vertices[i] = v
+            }
+        }
+
+        // Demi-cercle : un diamètre et un arc d'environ 180°.
+        if kinds.count == 2, let lineIndex = kinds.firstIndex(where: { !$0.isArc }) {
+            let arcIndex = 1 - lineIndex
+            let p = vertices[lineIndex], q = vertices[arcIndex]
+            if let circle = G.fitCircle(pieces[arcIndex], through: q, p) {
+                let sweep = G.sweep(of: [q] + pieces[arcIndex] + [p], around: circle.center)
+                if abs(abs(sweep) - .pi) < .pi / 7 {
+                    return (.semicircle, semicircle(diameter: p, q, bulgingTowards: pieces[arcIndex][pieces[arcIndex].count / 2]))
+                }
+            }
+        }
+
+        var outline = Outline(start: vertices[0])
+        for i in pieces.indices {
+            let a = vertices[i], b = vertices[(i + 1) % vertices.count]
+            if kinds[i].isArc, let arc = arc(pieces[i], from: a, to: b) {
+                outline.append(curve: arc)
+                outline.markCorner()
+            } else {
+                outline.line(to: b)
+            }
+        }
+        return (.closedPath, outline)
+    }
+
+    private static func semicircle(diameter p: CGPoint, _ q: CGPoint, bulgingTowards side: CGPoint) -> Outline {
+        let center = G.mul(G.add(p, q), 0.5)
+        let angle = G.snappedAngle(G.angle(of: G.sub(q, p)), tolerance: .pi / 22)
+        let radius = G.distance(p, q) / 2
+        let a = G.sub(center, G.mul(G.direction(angle), radius))
+        let b = G.add(center, G.mul(G.direction(angle), radius))
+        let bulge: CGFloat = G.cross(G.sub(b, a), G.sub(side, a)) > 0 ? 1 : -1
+        var outline = Outline(start: a)
+        outline.append(curve: G.arcPoints(center: center, radius: radius, start: angle + .pi, sweep: -bulge * .pi))
+        outline.markCorner()
+        outline.line(to: a)
+        return outline
+    }
+
+    // MARK: - Formes ouvertes
+
+    private static func openShape(_ p: [CGPoint], nearby: [[CGPoint]], _ scale: Scale) -> (Shape, Outline)? {
+        guard p.count >= 4 else { return nil }
+        let diagonal = G.diagonal(p)
+        guard diagonal >= 12 else { return nil }
+        if let line = straightSegment(p) {
+            return (.line, Outline.polygon([line.0, line.1], closed: false))
+        }
+        // Un arc ou le graphe d'une fonction d'un seul tenant, avant de
+        // chercher des coins : le sommet serré d'une parabole n'est pas un angle.
+        let k = scale.window
+        if let smooth = arcOrFunction(p, diagonal: diagonal, window: k) { return smooth }
+
+        var p = p
+        var corners = G.corners(p, cyclic: false, window: k)
+        // Un crochet en bout de trait (pose ou levée du crayon) n'est pas un côté.
+        let tiny = max(3, min(diagonal * 0.06, 10))
+        if let last = corners.last, G.length(Array(p[last...])) < tiny {
+            p.removeSubrange((last + 1)...)
+            corners.removeLast()
+        }
+        if let first = corners.first, G.length(Array(p[...first])) < tiny {
+            p.removeSubrange(..<first)
+            corners = corners.dropFirst().map { $0 - first }
+        }
+        guard corners.count <= 8 else { return nil }
+        let pieces = split(p, at: corners)
+        let kinds = pieces.map { classify($0, window: k, diagonal: diagonal) }
+
+        if let arrow = arrow(p, scale) { return arrow }
+        if let head = arrowhead(p, nearby: nearby) { return head }
+        if kinds.allSatisfy(\.isLine), pieces.count >= 2 {
+            let groups = mergedCollinear(pieces)
+            // Des sommets arrondis qu'une courbe lisse suit avec aussi peu de
+            // morceaux : c'est une courbe (sinusoïde…), pas une ligne brisée.
+            let smooth = groups.count >= 3
+                ? smoothCurve(p, corners: [], closed: false, diagonal: diagonal, maxPieces: groups.count + (groups.count >= 4 ? 1 : 0)) : nil
+            if smooth == nil, let polyline = polyline(groups, points: p, diagonal: diagonal) { return polyline }
+        }
+
+        let turning = G.totalTurning(p, step: k)
+        guard turning < 4 * .pi else { return nil }
+        let sharp = sharpCorners(p, corners: corners, window: k)
+        if sharp.count == corners.count, pieces.count > 1, kinds.allSatisfy({ $0 != .curve }), !kinds.allSatisfy(\.isLine) {
+            return (.path, openComposite(pieces, kinds: kinds))
+        }
+        guard diagonal >= 24, sharp.count <= 4,
+              let outline = smoothCurve(p, corners: sharp, closed: false, diagonal: diagonal, maxPieces: 8)
+        else { return nil }
+        return (.curve, outline)
+    }
+
+    /// Extrémités d'un trait droit (alignées à 0°, 45°, 90°… si proches).
+    private static func straightSegment(_ p: [CGPoint]) -> (CGPoint, CGPoint)? {
+        guard let a = p.first, let b = p.last else { return nil }
+        let chord = G.distance(a, b)
+        guard chord > 8, var line = G.fitLine(p) else { return nil }
+        let deviation = p.map(line.distance).max() ?? 0
+        guard deviation < chord * 0.045 + 1.2 else { return nil }
+        line.direction = G.direction(G.snappedAngle(G.angle(of: line.direction), tolerance: .pi / 36, step: .pi / 4))
+        return (line.project(a), line.project(b))
+    }
+
+    private static func split(_ p: [CGPoint], at corners: [Int]) -> [[CGPoint]] {
+        let bounds = [0] + corners + [p.count - 1]
+        return zip(bounds, bounds.dropFirst()).map { Array(p[$0...$1]) }
+    }
+
+    enum PieceKind: Equatable {
+        case line(ShapeGeometry.Line)
+        case arc(CGFloat)
+        case curve
+
+        var isArc: Bool { if case .arc = self { true } else { false } }
+        var isLine: Bool { if case .line = self { true } else { false } }
+
+        static func == (lhs: PieceKind, rhs: PieceKind) -> Bool {
+            switch (lhs, rhs) {
+            case (.line, .line), (.arc, .arc), (.curve, .curve): true
+            default: false
+            }
+        }
+    }
+
+    /// Un morceau entre deux coins : droit, arc de cercle, ou courbe libre.
+    private static func classify(_ piece: [CGPoint], window k: Int, diagonal: CGFloat) -> PieceKind {
+        if let line = straightLine(through: piece, window: k, diagonal: diagonal * 0.6) { return .line(line) }
+        if let circle = G.fitCircle(piece), circle.radius < diagonal * 4 {
+            let mean = meanDistance(piece) { circle.distance(to: $0) }
+            let worst = piece.map { circle.distance(to: $0) }.max() ?? 0
+            let sweep = G.sweep(of: piece, around: circle.center)
+            if mean < diagonal * 0.014, worst < diagonal * 0.045, abs(sweep) > .pi / 8 { return .arc(sweep) }
+        }
+        return .curve
+    }
+
+    /// Arc de cercle passant exactement par a et b, du côté du tracé.
+    private static func arc(_ piece: [CGPoint], from a: CGPoint, to b: CGPoint) -> [CGPoint]? {
+        guard let circle = G.fitCircle(piece, through: a, b) else { return nil }
+        let sweep = G.sweep(of: [a] + piece + [b], around: circle.center)
+        return G.arcPoints(center: circle.center, radius: circle.radius, start: G.angle(of: G.sub(a, circle.center)), sweep: sweep)
+    }
+
+    /// Arc de cercle ou graphe de fonction (parabole, sinusoïde, puissance,
+    /// exponentielle, logarithme, hyperbole ; y = f(x) ou x = f(y)) qui suit
+    /// fidèlement tout le trait. Les modèles sont mis en concurrence : le plus
+    /// fidèle l'emporte, un paramètre de plus devant se payer d'un meilleur
+    /// ajustement ; l'arc, le plus courant, est un peu favorisé.
+    private static func arcOrFunction(_ p: [CGPoint], diagonal: CGFloat, window k: Int) -> (Shape, Outline)? {
+        guard let a = p.first else { return nil }
+        var arc: (circle: ShapeGeometry.Circle, sweep: CGFloat, mean: CGFloat)?
+        if let circle = G.fitCircle(p), circle.radius < diagonal * 3 {
+            let sweep = G.sweep(of: p, around: circle.center)
+            let mean = meanDistance(p) { circle.distance(to: $0) }
+            let worst = p.map { circle.distance(to: $0) }.max() ?? 0
+            if mean < diagonal * 0.015, worst < diagonal * 0.045, abs(sweep) > .pi / 7 { arc = (circle, sweep, mean) }
+        }
+        let cornered = !sharpCorners(p, corners: G.corners(p, cyclic: false, window: k), window: k).isEmpty
+        // Par famille, le plus fidèle (ou sa version aux valeurs rondes),
+        // s'il est vraisemblable.
+        var zigzag: Bool?
+        let fits = FunctionFitter.bestPerFamily(FunctionFitter.fits(p)) { fit in
+            guard fit.curve.family == .sinusoid else { return isPlausible(fit, diagonal: diagonal, cornered: cornered) }
+            guard isPlausible(fit, diagonal: diagonal, cornered: false) else { return false }
+            if zigzag == nil { zigzag = isZigzag(p, window: k, diagonal: diagonal) }
+            return zigzag == false
+        }
+        // Le plus fidèle, un paramètre de plus devant se payer.
+        func score(_ fit: FunctionFitter.Fit) -> CGFloat { fit.mean * (1 + 0.12 * CGFloat(fit.freedom - 3)) }
+        let best = fits.min { score($0) < score($1) }.map { (fit: $0, score: score($0)) }
+        // L'arc, plus simple, est favorisé si la fonction a une courbure
+        // presque constante ; pas si elle varie nettement (exponentielle…).
+        var arcBonus: CGFloat = 1.15
+        if let best, best.fit.curve.family != .sinusoid {
+            let radii = best.fit.curve.radii
+            if radii.max > radii.min * 2.5 { arcBonus = 1.05 }
+        }
+        if let arc, arc.mean <= (best?.score ?? .infinity) * arcBonus {
+            let start = G.angle(of: G.sub(a, arc.circle.center))
+            let points = G.arcPoints(center: arc.circle.center, radius: arc.circle.radius, start: start, sweep: arc.sweep)
+            return (.arc, Outline.curve(points))
+        }
+        if let best, let outline = Outline.graph(best.fit.curve) {
+            return (Shape(best.fit.curve), outline)
+        }
+        return nil
+    }
+
+    /// Ligne brisée à coins vifs (zigzag, chevron) : une sinusoïde la
+    /// suivrait, mais ses sommets arrondis trahiraient le dessin.
+    private static func isZigzag(_ p: [CGPoint], window k: Int, diagonal: CGFloat) -> Bool {
+        let corners = G.corners(p, cyclic: false, window: k)
+        guard !corners.isEmpty, corners.count <= 16 else { return false }
+        let pieces = split(p, at: corners)
+        guard pieces.allSatisfy({ classify($0, window: k, diagonal: diagonal).isLine }) else { return false }
+        let groups = mergedCollinear(pieces)
+        guard groups.count >= 2, polyline(groups, points: p, diagonal: diagonal) != nil else { return false }
+        // Des sommets arrondis qu'une courbe lisse suit avec aussi peu de
+        // morceaux : c'est une courbe (comme dans `openShape`).
+        return groups.count < 3
+            || smoothCurve(p, corners: [], closed: false, diagonal: diagonal, maxPieces: groups.count + (groups.count >= 4 ? 1 : 0)) == nil
+    }
+
+    /// Le graphe suit-il le trait d'assez près pour le remplacer ?
+    private static func isPlausible(_ fit: FunctionFitter.Fit, diagonal: CGFloat, cornered: Bool) -> Bool {
+        let curve = fit.curve
+        guard fit.mean < diagonal * 0.014, fit.worst < diagonal * 0.045 else { return false }
+        // Un trait à angles vifs est une ligne brisée, sauf le sommet serré
+        // d'une parabole.
+        let parabola = curve.family == .power && curve.rate == 2 && curve.start * curve.end < 0
+        if cornered && !parabola { return false }
+        // Un virage très serré est un coin (un « L » n'est pas une hyperbole).
+        if !parabola, curve.family != .sinusoid, curve.radii.min < diagonal * 0.06 { return false }
+        if curve.family == .sinusoid {
+            // Au moins trois quarts de période, et des ondulations nettes.
+            // Une longueur d'onde d'au moins ~1 cm : en dessous, c'est de l'écriture.
+            let periods = abs(curve.end - curve.start) * curve.rate / (2 * .pi)
+            let wavelength = 2 * .pi / curve.rate * Double(curve.unit)
+            let height = 2 * CGFloat(abs(curve.amplitude)) * curve.unit
+            return periods >= 0.75 && wavelength >= 36 && height >= max(8, diagonal * 0.04)
+                && fit.mean < height * 0.11 && fit.worst < height * 0.35
+        }
+        return true
+    }
+
+    /// Morceaux droits regroupés quand deux voisins sont presque alignés.
+    private static func mergedCollinear(_ pieces: [[CGPoint]]) -> [[CGPoint]] {
+        var groups = pieces
+        while groups.count > 1 {
+            let lines = groups.compactMap { G.fitLine($0) }
+            guard lines.count == groups.count else { break }
+            var weakest: (index: Int, angle: CGFloat)?
+            for i in 1..<lines.count {
+                let turn = acos(min(max(G.dot(lines[i - 1].direction, lines[i].direction), -1), 1))
+                if turn < weakest?.angle ?? .infinity { weakest = (i, turn) }
+            }
+            guard let weakest, weakest.angle < .pi / 9 else { break }
+            groups[weakest.index - 1] += groups[weakest.index].dropFirst()
+            groups.remove(at: weakest.index)
+        }
+        return groups
+    }
+
+    /// Ligne brisée : côtés droits, sommets aux intersections, directions
+    /// alignées sur 0°, 45°, 90°… si proches. Nil si un sommet n'est pas un
+    /// vrai coin (virage arrondi).
+    private static func polyline(_ groups: [[CGPoint]], points: [CGPoint], diagonal: CGFloat) -> (Shape, Outline)? {
+        var lines = groups.compactMap { G.fitLine($0) }
+        guard lines.count == groups.count, let start = groups.first?.first, let end = groups.last?.last else { return nil }
+        var vertices = [lines[0].project(start)]
+        for i in 1..<max(lines.count, 1) {
+            guard let vertex = lines[i - 1].intersection(with: lines[i]) else { return nil }
+            vertices.append(vertex)
+        }
+        vertices.append(lines[lines.count - 1].project(end))
+        for i in vertices.indices.dropFirst().dropLast() {
+            guard isSharp(vertices[i], between: vertices[i - 1], vertices[i + 1], points: points, diagonal: diagonal) else { return nil }
+        }
+        // Alignement sur les axes, puis sommets recalculés.
+        for i in lines.indices {
+            let angle = G.snappedAngle(G.angle(of: lines[i].direction), tolerance: .pi / 30, step: .pi / 4)
+            lines[i].direction = G.direction(angle)
+        }
+        vertices = [lines[0].project(start)]
+        for i in 1..<max(lines.count, 1) {
+            guard let vertex = lines[i - 1].intersection(with: lines[i]) else { return nil }
+            vertices.append(vertex)
+        }
+        vertices.append(lines[lines.count - 1].project(end))
+        return (lines.count == 1 ? .line : .polyline, Outline.polygon(vertices, closed: false))
+    }
+
+    /// Coins francs : le virage se fait d'un coup (aussi net sur ±k/3 points
+    /// que sur ±k), là où une courbe tourne progressivement.
+    private static func sharpCorners(_ p: [CGPoint], corners: [Int], window k: Int, cyclic: Bool = false) -> [Int] {
+        let fine = max(1, k / 3), n = p.count
+        func at(_ i: Int) -> CGPoint { p[((i % n) + n) % n] }
+        return corners.filter { c in
+            let reach = cyclic ? k : min(k, c, n - 1 - c)
+            guard reach > fine else { return false }
+            let wide = G.turnAngle(at(c - reach), p[c], at(c + reach))
+            let tight = G.turnAngle(at(c - fine), p[c], at(c + fine))
+            return wide > .pi / 4 && tight > wide * 0.7
+        }
+    }
+
+    /// Segments et arcs entre les coins d'un trait ouvert.
+    private static func openComposite(_ pieces: [[CGPoint]], kinds: [PieceKind]) -> Outline {
+        var vertices = pieces.map { $0[0] } + [pieces[pieces.count - 1].last ?? .zero]
+        for i in 1..<pieces.count {
+            if case .line(let a) = kinds[i - 1], case .line(let b) = kinds[i], let v = a.intersection(with: b) {
+                vertices[i] = v
+            }
+        }
+        if case .line(let first) = kinds[0] { vertices[0] = first.project(vertices[0]) }
+        if case .line(let last) = kinds[kinds.count - 1] { vertices[vertices.count - 1] = last.project(vertices[vertices.count - 1]) }
+        var outline = Outline(start: vertices[0])
+        for i in pieces.indices {
+            if kinds[i].isArc, let arc = arc(pieces[i], from: vertices[i], to: vertices[i + 1]) {
+                outline.append(curve: arc)
+                outline.markCorner()
+            } else {
+                outline.line(to: vertices[i + 1])
+            }
+        }
+        return outline
+    }
+
+    /// Courbe lissée (cubiques de Bézier) qui garde les coins francs.
+    private static func smoothCurve(_ p: [CGPoint], corners: [Int], closed: Bool, diagonal: CGFloat, maxPieces: Int) -> Outline? {
+        let tolerance = min(max(diagonal * 0.022, 1.5), 9)
+        var runs: [[CGPoint]] = []
+        if closed && corners.isEmpty {
+            let n = p.count, look = max(2, n / 40)
+            let tangent = G.unit(G.sub(p[look], p[n - look]))
+            let cubics = G.fitCubics(p + [p[0]], tolerance: tolerance, startTangent: tangent, endTangent: G.mul(tangent, -1))
+            guard cubics.count <= maxPieces else { return nil }
+            return Outline.curve(cubics.flatMap { Array($0.sampled.dropLast()) } + [p[0]])
+        } else if closed {
+            let rotated = Array(p[corners[0]...]) + Array(p[..<corners[0]]) + [p[corners[0]]]
+            let shifted = corners.map { $0 - corners[0] } + [p.count]
+            runs = zip(shifted, shifted.dropFirst()).map { Array(rotated[$0...$1]) }
+        } else {
+            runs = split(p, at: corners)
+        }
+        var cubicCount = 0
+        guard let start = runs.first?.first else { return nil }
+        var outline = Outline(start: start)
+        for run in runs {
+            let cubics = G.fitCubics(run, tolerance: tolerance)
+            cubicCount += cubics.count
+            for cubic in cubics { outline.append(curve: cubic.sampled) }
+            outline.markCorner()
+        }
+        return cubicCount <= maxPieces ? outline : nil
+    }
+
+    // MARK: - Flèches
+
+    /// Flèche d'un seul trait : la tige (droite ou courbe), puis une branche
+    /// de la pointe, retour à la pointe, et l'autre branche. La pointe est
+    /// cherchée sans se fier aux coins : un aller-retour (branche 1) qui
+    /// revient près de son départ, suivi d'un trait droit (branche 2).
+    private static func arrow(_ p: [CGPoint], _ scale: Scale) -> (Shape, Outline)? {
+        let n = p.count
+        guard n >= 12 else { return nil }
+        var cumulative: [CGFloat] = [0]
+        for i in 1..<n { cumulative.append(cumulative[i - 1] + G.distance(p[i - 1], p[i])) }
+        var best: (tip: Int, back: Int, barb: Int, end: Int, score: CGFloat)?
+        for j in stride(from: n - 3, through: n / 3, by: -1) {
+            // Branche 2 : de j à son bout (le point le plus éloigné, un crochet
+            // final ne compte pas), droite.
+            var end = n - 1, l2: CGFloat = 0
+            for m in j..<n where G.distance(p[m], p[j]) > l2 { end = m; l2 = G.distance(p[m], p[j]) }
+            guard l2 > 3, cumulative[end] - cumulative[j] < l2 * 1.25 + 2,
+                  cumulative[n - 1] - cumulative[end] < max(l2 * 0.3, 4) else { continue }
+            for i in stride(from: j - 3, through: n / 4, by: -1) {
+                let gap = G.distance(p[i], p[j])
+                guard gap < l2 * 0.5 + 3 else { continue }
+                // Branche 1 : aller-retour de i à j.
+                var far = i, l1: CGFloat = 0
+                for m in i...j where G.distance(p[m], p[i]) > l1 { far = m; l1 = G.distance(p[m], p[i]) }
+                guard l1 > max(3, gap * 2), cumulative[j] - cumulative[i] < l1 * 2.5 + 3,
+                      cumulative[i] > max(l1, l2) * 1.4, max(l1, l2) / min(l1, l2) < 3 else { continue }
+                let score = gap / min(l1, l2)
+                if score < best?.score ?? .infinity { best = (i, j, far, end, score) }
+            }
+        }
+        guard let best else { return nil }
+        let tip = p[best.tip], barbEnd1 = p[best.barb], tip2 = p[best.back], barbEnd2 = p[best.end]
+        let shaftPoints = Array(p[...best.tip])
+        let barb1 = G.sub(barbEnd1, tip), barb2 = G.sub(barbEnd2, tip2)
+
+        // La tige, redessinée pour elle-même.
+        let shaft: (Shape, Outline)?
+        if let segment = straightSegment(shaftPoints) {
+            shaft = (.line, Outline.polygon([segment.0, segment.1], closed: false))
+        } else {
+            shaft = openShape(shaftPoints, nearby: [], scale)
+        }
+        guard let (_, shaftOutline) = shaft, shaftOutline.points.count >= 2 else { return nil }
+        let end = shaftOutline.points[shaftOutline.points.count - 1]
+        let back = backwardDirection(of: shaftOutline.points)
+        guard let head = arrowheadBarbs(tip: end, back: back, barbs: [barb1, barb2]) else { return nil }
+        var outline = shaftOutline
+        outline.line(to: head.0)
+        outline.line(to: end)
+        outline.line(to: head.1)
+        return (.arrow, outline)
+    }
+
+    /// Pointe de flèche « > » tracée à part, au bout d'un trait existant.
+    private static func arrowhead(_ p: [CGPoint], nearby: [[CGPoint]]) -> (Shape, Outline)? {
+        // Le « > » : ses deux bouts, et le point le plus éloigné de la corde.
+        guard !nearby.isEmpty, let barbEnd1 = p.first, let barbEnd2 = p.last,
+              let apexIndex = p.indices.max(by: {
+                  G.distanceToSegment(p[$0], barbEnd1, barbEnd2) < G.distanceToSegment(p[$1], barbEnd1, barbEnd2)
+              }), apexIndex > 0, apexIndex < p.count - 1 else { return nil }
+        let apex = p[apexIndex]
+        // Deux branches droites.
+        for (leg, a, b) in [(p[...apexIndex], barbEnd1, apex), (p[apexIndex...], apex, barbEnd2)] {
+            let worst = leg.map { G.distanceToSegment($0, a, b) }.max() ?? 0
+            guard worst < G.distance(a, b) * 0.15 + 1 else { return nil }
+        }
+        let barb1 = G.sub(barbEnd1, apex), barb2 = G.sub(barbEnd2, apex)
+        let l1 = G.norm(barb1), l2 = G.norm(barb2)
+        guard l1 > 3, l2 > 3, max(l1, l2) / min(l1, l2) < 2.5 else { return nil }
+        let opening = acos(min(max(G.dot(G.unit(barb1), G.unit(barb2)), -1), 1))
+        guard opening > .pi / 7, opening < .pi * 0.72 else { return nil }
+        let bisector = G.unit(G.add(G.unit(barb1), G.unit(barb2)))
+
+        var best: (tip: CGPoint, back: CGPoint, distance: CGFloat)?
+        for other in nearby where other.count >= 2 {
+            for points in [other, other.reversed()] {
+                guard let end = points.last else { continue }
+                let d = G.distance(end, apex)
+                guard d < max(10, (l1 + l2) / 2 * 0.6), d < best?.distance ?? .infinity else { continue }
+                let back = backwardDirection(of: points)
+                guard G.dot(back, bisector) > cos(.pi / 4.5) else { continue }
+                best = (end, back, d)
+            }
+        }
+        guard let best, let head = arrowheadBarbs(tip: best.tip, back: best.back, barbs: [barb1, barb2]) else { return nil }
+        var outline = Outline(start: head.0)
+        outline.line(to: best.tip)
+        outline.line(to: head.1)
+        return (.arrowhead, outline)
+    }
+
+    /// Direction qui repart de l'extrémité d'un trait vers son intérieur.
+    private static func backwardDirection(of points: [CGPoint]) -> CGPoint {
+        guard let end = points.last else { return .zero }
+        let reach = min(G.length(points) * 0.15, 30)
+        var travelled: CGFloat = 0
+        var previous = end
+        for p in points.reversed().dropFirst() {
+            travelled += G.distance(previous, p)
+            previous = p
+            if travelled >= reach { break }
+        }
+        return G.unit(G.sub(previous, end))
+    }
+
+    /// Branches symétriques de la pointe, de part et d'autre de la tige.
+    private static func arrowheadBarbs(tip: CGPoint, back: CGPoint, barbs: [CGPoint]) -> (CGPoint, CGPoint)? {
+        let angles = barbs.map { barb in
+            G.wrapped(G.angle(of: barb) - G.angle(of: back))
+        }
+        // Une branche de chaque côté, inclinées de 8° à 75° sur la tige.
+        guard angles[0] * angles[1] < 0,
+              angles.allSatisfy({ abs($0) > .pi / 22 && abs($0) < .pi * 0.42 }) else { return nil }
+        let spread = min(max((abs(angles[0]) + abs(angles[1])) / 2, .pi / 12), .pi / 3)
+        let length = (G.norm(barbs[0]) + G.norm(barbs[1])) / 2
+        let base = G.angle(of: back)
+        let sign: CGFloat = angles[0] > 0 ? 1 : -1
+        return (
+            G.add(tip, G.mul(G.direction(base + sign * spread), length)),
+            G.add(tip, G.mul(G.direction(base - sign * spread), length))
         )
-        var error: CGFloat = 0
-        for p in points {
-            let dx = p.x - center.x, dy = p.y - center.y
-            let pu = (dx * u.x + dy * u.y) / a
-            let pv = (dx * v.x + dy * v.y) / b
-            error += abs(sqrt(pu * pu + pv * pv) - 1)
-        }
-        error /= count
-        let isCircle = min(a, b) / max(a, b) > 0.85
-        if isCircle {
-            let r = (a + b) / 2
-            a = r
-            b = r
-        }
-        let perimeter = 2 * .pi * sqrt((a * a + b * b) / 2)
-        let steps = max(36, Int(perimeter / 3))
-        let outline = (0...steps).map { i -> CGPoint in
-            let t = CGFloat(i) / CGFloat(steps) * 2 * .pi
-            let pu = a * cos(t), pv = b * sin(t)
-            return CGPoint(x: center.x + u.x * pu + v.x * pv, y: center.y + u.y * pu + v.y * pv)
-        }
-        return EllipseFit(error: error, isCircle: isCircle, outline: outline)
     }
 
     // MARK: - Construction du trait
 
-    private static func makeStroke(like stroke: PKStroke, through outline: [CGPoint]) -> PKStroke {
+    private static func meanDistance(_ points: [CGPoint], _ distance: (CGPoint) -> CGFloat) -> CGFloat {
+        points.isEmpty ? .infinity : points.reduce(0) { $0 + distance($1) } / CGFloat(points.count)
+    }
+
+    /// Trait PencilKit le long du contour, avec l'encre, l'épaisseur et
+    /// l'opacité du trait d'origine. PencilKit lisse ses points en B-spline :
+    /// chaque angle vif est répété trois fois pour rester net.
+    private static func makeStroke(like stroke: PKStroke, along outline: Outline) -> PKStroke {
+        let scale = max(hypot(stroke.transform.a, stroke.transform.b), 0.01)
+        let points = strokePoints(like: stroke, along: outline, sizeScale: scale)
+        let path = PKStrokePath(controlPoints: points, creationDate: stroke.path.creationDate)
+        return PKStroke(ink: stroke.ink, path: path)
+    }
+
+    private static func strokePoints(like stroke: PKStroke, along outline: Outline, sizeScale: CGFloat) -> [PKStrokePoint] {
         let originals = Array(stroke.path)
         func median(_ values: [CGFloat]) -> CGFloat {
             let sorted = values.sorted()
             return sorted.isEmpty ? 1 : sorted[sorted.count / 2]
         }
-        let scale = max(hypot(stroke.transform.a, stroke.transform.b), 0.01)
         let size = CGSize(
-            width: median(originals.map(\.size.width)) * scale,
-            height: median(originals.map(\.size.height)) * scale
+            width: median(originals.map(\.size.width)) * sizeScale,
+            height: median(originals.map(\.size.height)) * sizeScale
         )
         let opacity = median(originals.map(\.opacity))
         let force = median(originals.map(\.force))
         let reference = originals.first
-        let points = outline.enumerated().map { index, location in
+        var locations: [CGPoint] = []
+        for (index, point) in outline.points.enumerated() {
+            let copies = outline.corners.contains(index) ? 3 : 1
+            locations.append(contentsOf: repeatElement(point, count: copies))
+        }
+        return locations.enumerated().map { index, location in
             PKStrokePoint(
                 location: location, timeOffset: Double(index) * 0.004, size: size,
                 opacity: opacity, force: force,
                 azimuth: reference?.azimuth ?? 0, altitude: reference?.altitude ?? .pi / 2
             )
         }
-        let path = PKStrokePath(controlPoints: points, creationDate: stroke.path.creationDate)
-        return PKStroke(ink: stroke.ink, path: path)
-    }
-
-    /// Points rapprochés le long des segments, pour des angles nets.
-    private static func sampled(polyline: [CGPoint], closed: Bool) -> [CGPoint] {
-        var vertices = polyline
-        if closed, let first = vertices.first { vertices.append(first) }
-        guard var previous = vertices.first else { return [] }
-        var result = [previous]
-        for vertex in vertices.dropFirst() {
-            let steps = max(1, Int(distance(previous, vertex) / 3))
-            for step in 1...steps {
-                let t = CGFloat(step) / CGFloat(steps)
-                result.append(CGPoint(x: previous.x + (vertex.x - previous.x) * t, y: previous.y + (vertex.y - previous.y) * t))
-            }
-            previous = vertex
-        }
-        return result
-    }
-
-    /// Fin de ligne alignée à l'horizontale, la verticale ou à 45° si elle en est proche.
-    private static func snappedEnd(from a: CGPoint, to b: CGPoint) -> CGPoint {
-        let length = distance(a, b)
-        let angle = snappedAngle(atan2(b.y - a.y, b.x - a.x), tolerance: .pi / 36, step: .pi / 4)
-        return CGPoint(x: a.x + cos(angle) * length, y: a.y + sin(angle) * length)
-    }
-
-    private static func snappedAngle(_ angle: CGFloat, tolerance: CGFloat, step: CGFloat = .pi / 2) -> CGFloat {
-        let nearest = (angle / step).rounded() * step
-        return abs(angle - nearest) < tolerance ? nearest : angle
-    }
-
-    // MARK: - Géométrie
-
-    static func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
-        hypot(a.x - b.x, a.y - b.y)
-    }
-
-    private static func thinned(_ points: [CGPoint], minDistance: CGFloat) -> [CGPoint] {
-        var result: [CGPoint] = []
-        for p in points where result.last.map({ distance($0, p) >= minDistance }) ?? true {
-            result.append(p)
-        }
-        return result
-    }
-
-    private static func boundingBox(_ points: [CGPoint]) -> CGRect {
-        let xs = points.map(\.x), ys = points.map(\.y)
-        return CGRect(x: xs.min() ?? 0, y: ys.min() ?? 0, width: (xs.max() ?? 0) - (xs.min() ?? 0), height: (ys.max() ?? 0) - (ys.min() ?? 0))
-    }
-
-    private static func pathLength(_ points: [CGPoint]) -> CGFloat {
-        zip(points, points.dropFirst()).reduce(0) { $0 + distance($1.0, $1.1) }
-    }
-
-    private static func distanceToSegment(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGFloat {
-        let dx = b.x - a.x, dy = b.y - a.y
-        let lengthSquared = dx * dx + dy * dy
-        guard lengthSquared > 0 else { return distance(p, a) }
-        let t = min(max(((p.x - a.x) * dx + (p.y - a.y) * dy) / lengthSquared, 0), 1)
-        return distance(p, CGPoint(x: a.x + t * dx, y: a.y + t * dy))
-    }
-
-    private static func meanDistance(_ points: [CGPoint], toPolyline vertices: [CGPoint], closed: Bool) -> CGFloat {
-        var segments = Array(zip(vertices, vertices.dropFirst()))
-        if closed, let first = vertices.first, let last = vertices.last { segments.append((last, first)) }
-        guard !segments.isEmpty, !points.isEmpty else { return .infinity }
-        let total = points.reduce(CGFloat(0)) { sum, p in
-            sum + (segments.map { distanceToSegment(p, $0.0, $0.1) }.min() ?? 0)
-        }
-        return total / CGFloat(points.count)
-    }
-
-    /// Angle de virage en un sommet (0 = tout droit, π = demi-tour).
-    private static func turnAngle(_ a: CGPoint, _ b: CGPoint, _ c: CGPoint) -> CGFloat {
-        let v1 = CGPoint(x: b.x - a.x, y: b.y - a.y)
-        let v2 = CGPoint(x: c.x - b.x, y: c.y - b.y)
-        let n1 = hypot(v1.x, v1.y), n2 = hypot(v2.x, v2.y)
-        guard n1 > 0, n2 > 0 else { return 0 }
-        let cosine = min(max((v1.x * v2.x + v1.y * v2.y) / (n1 * n2), -1), 1)
-        return acos(cosine)
-    }
-
-    /// Simplification de Ramer–Douglas–Peucker.
-    private static func rdp(_ points: [CGPoint], epsilon: CGFloat) -> [CGPoint] {
-        guard points.count > 2, let first = points.first, let last = points.last else { return points }
-        var maxDistance: CGFloat = 0
-        var index = 0
-        for i in 1..<(points.count - 1) {
-            let d = distanceToSegment(points[i], first, last)
-            if d > maxDistance {
-                maxDistance = d
-                index = i
-            }
-        }
-        // Trait fermé : le premier et le dernier point se confondent.
-        if distance(first, last) < 1 {
-            let far = points.indices.max { distance(points[$0], first) < distance(points[$1], first) } ?? index
-            if far > 0 && far < points.count - 1 {
-                let left = rdp(Array(points[...far]), epsilon: epsilon)
-                let right = rdp(Array(points[far...]), epsilon: epsilon)
-                return left.dropLast() + right
-            }
-        }
-        guard maxDistance > epsilon else { return [first, last] }
-        let left = rdp(Array(points[...index]), epsilon: epsilon)
-        let right = rdp(Array(points[index...]), epsilon: epsilon)
-        return left.dropLast() + right
     }
 }

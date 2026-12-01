@@ -4,8 +4,10 @@ import UniformTypeIdentifiers
 
 // MARK: - Sélection au lasso
 
-/// Cadre de la sélection : on la déplace, on l'agrandit par le coin, et une
-/// barre propose couleur, épaisseur, duplication, conversion en texte…
+/// Cadre de la sélection : on la déplace ; on change sa largeur (bord droit),
+/// sa hauteur (bord bas) ou les deux (coin), indépendamment l'une de l'autre
+/// sauf si les proportions sont verrouillées. Une barre propose couleur,
+/// épaisseur, duplication, conversion en texte…
 /// Seuls le cadre et la barre captent les touchers : on peut défiler autour.
 struct LassoSelectionOverlay: View {
     let model: NoteEditorModel
@@ -21,6 +23,10 @@ struct LassoSelectionOverlay: View {
     @Environment(ToolPalette.self) private var palette
     @State private var barWidth: CGFloat = 400
     @State private var containerSize: CGSize = .zero
+    /// Proportions verrouillées : largeur et hauteur changent ensemble.
+    @AppStorage("lassoKeepsProportions") private var keepsProportions = false
+
+    private enum Resize { case corner, width, height }
 
     private var zoom: CGFloat { max(model.viewport.zoom, 0.01) }
 
@@ -57,23 +63,17 @@ struct LassoSelectionOverlay: View {
                     .offset(x: rect.minX, y: rect.minY)
                     .accessibilityLabel("Sélection : glissez pour la déplacer")
 
-                Circle()
-                    .fill(.white)
-                    .overlay(Circle().strokeBorder(Color.accentColor, lineWidth: 2.5))
-                    .frame(width: 24, height: 24)
-                    .contentShape(Circle().inset(by: -12))
-                    .gesture(
-                        DragGesture(minimumDistance: 1)
-                            .onChanged { value in
-                                let start = begin(selection.bounds)
-                                model.updateSelectionTransform(scale(start, by: value.translation))
-                            }
-                            .onEnded { value in
-                                if let start = startBounds { end(scale(start, by: value.translation)) }
-                            }
-                    )
-                    .offset(x: rect.maxX - 12, y: rect.maxY - 12)
-                    .accessibilityLabel("Redimensionner la sélection")
+                let frame = CGRect(x: rect.minX, y: rect.minY, width: max(rect.width, 24), height: max(rect.height, 24))
+                if frame.height >= 48 {
+                    resizeHandle(.width, bounds: selection.bounds)
+                        .offset(x: frame.maxX - 6, y: frame.midY - 14)
+                }
+                if frame.width >= 48 {
+                    resizeHandle(.height, bounds: selection.bounds)
+                        .offset(x: frame.midX - 14, y: frame.maxY - 6)
+                }
+                resizeHandle(.corner, bounds: selection.bounds)
+                    .offset(x: frame.maxX - 12, y: frame.maxY - 12)
 
                 if model.selectionPreview == nil && startBounds == nil {
                     ViewThatFits(in: .horizontal) {
@@ -118,7 +118,16 @@ struct LassoSelectionOverlay: View {
                 .menuIndicator(.hidden)
                 .tint(.primary)
                 .accessibilityLabel("Épaisseur du trait")
+                if model.lassoCurveStrokeIndex != nil {
+                    barButton("Courbe", systemImage: "function", showsTitle: showsTitles,
+                              accessibilityTitle: "Modifier la courbe") { model.editLassoCurve() }
+                }
                 separator
+            }
+            barButton(keepsProportions ? "Proportions" : "Libre", systemImage: keepsProportions ? "lock" : "lock.open",
+                      showsTitle: showsTitles,
+                      accessibilityTitle: keepsProportions ? "Proportions verrouillées" : "Largeur et hauteur indépendantes") {
+                keepsProportions.toggle()
             }
             barButton("Copier", systemImage: "doc.on.doc", showsTitle: showsTitles) { model.copySelection() }
             barButton("Couper", systemImage: "scissors", showsTitle: showsTitles) { model.cutSelection() }
@@ -189,12 +198,45 @@ struct LassoSelectionOverlay: View {
         }
     }
 
-    /// Agrandissement uniforme depuis le coin haut gauche.
-    private func scale(_ start: CGRect, by translation: CGSize) -> CGAffineTransform {
-        let width = max(start.width, 1)
-        let factor = max(0.15, (width + translation.width / zoom) / width)
+    /// Poignée de redimensionnement : rond au coin, barrette sur les bords.
+    private func resizeHandle(_ resize: Resize, bounds: CGRect) -> some View {
+        let size: CGSize = switch resize {
+        case .corner: CGSize(width: 24, height: 24)
+        case .width: CGSize(width: 12, height: 28)
+        case .height: CGSize(width: 28, height: 12)
+        }
+        return RoundedRectangle(cornerRadius: min(size.width, size.height) / 2)
+            .fill(.white)
+            .overlay(RoundedRectangle(cornerRadius: min(size.width, size.height) / 2).strokeBorder(Color.accentColor, lineWidth: 2.5))
+            .frame(width: size.width, height: size.height)
+            .contentShape(Rectangle().inset(by: -14))
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        let start = begin(bounds)
+                        model.updateSelectionTransform(scale(start, by: value.translation, resize))
+                    }
+                    .onEnded { value in
+                        if let start = startBounds { end(scale(start, by: value.translation, resize)) }
+                    }
+            )
+            .accessibilityLabel(resize == .corner ? "Redimensionner la sélection"
+                                : resize == .width ? "Changer la largeur" : "Changer la hauteur")
+    }
+
+    /// Étirement depuis le coin haut gauche : largeur et hauteur
+    /// indépendantes, ou ensemble si les proportions sont verrouillées.
+    private func scale(_ start: CGRect, by translation: CGSize, _ resize: Resize) -> CGAffineTransform {
+        let width = max(start.width, 1), height = max(start.height, 1)
+        var sx = max(0.15, (width + translation.width / zoom) / width)
+        var sy = max(0.15, (height + translation.height / zoom) / height)
+        switch resize {
+        case .corner: if keepsProportions { sy = sx }
+        case .width: sy = keepsProportions ? sx : 1
+        case .height: sx = keepsProportions ? sy : 1
+        }
         return CGAffineTransform(translationX: -start.minX, y: -start.minY)
-            .concatenating(CGAffineTransform(scaleX: factor, y: factor))
+            .concatenating(CGAffineTransform(scaleX: sx, y: sy))
             .concatenating(CGAffineTransform(translationX: start.minX, y: start.minY))
     }
 

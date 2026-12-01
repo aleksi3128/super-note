@@ -311,6 +311,11 @@ struct NotePaneView: View {
                     }
                 }
                 .overlay {
+                    if model.curveSelection != nil {
+                        FunctionCurveOverlay(model: model)
+                    }
+                }
+                .overlay {
                     if model.lassoSelection != nil {
                         LassoSelectionOverlay(
                             model: model,

@@ -51,6 +51,27 @@ nonisolated struct NoteImage: Codable, Sendable, Hashable, Identifiable {
     var frame: CGRect
 }
 
+/// Paramètres d'un trait qui est le graphe d'une fonction, modifiables après
+/// coup. Le trait est retrouvé par sa date de création et son nombre de
+/// points (conservés tels quels par PencilKit) ; la courbe est exprimée dans
+/// le repère de son tracé, avant la transformation du trait.
+nonisolated struct NoteFunctionCurve: Codable, Sendable, Equatable {
+    var strokeDate: Date
+    var pointCount: Int
+    var curve: FunctionCurve
+
+    init(stroke: PKStroke, curve: FunctionCurve) {
+        strokeDate = stroke.path.creationDate
+        pointCount = stroke.path.count
+        self.curve = curve
+    }
+
+    /// Un trait gommé en partie (masque) n'est plus la courbe.
+    func matches(_ stroke: PKStroke) -> Bool {
+        stroke.path.creationDate == strokeDate && stroke.path.count == pointCount && stroke.mask == nil
+    }
+}
+
 /// Contenu d'un fichier `.supernote` (property list binaire).
 nonisolated struct NoteFile: Codable, Sendable {
     static let fileExtension = "supernote"
@@ -70,11 +91,14 @@ nonisolated struct NoteFile: Codable, Sendable {
     var handwrittenText = ""
     /// Empreinte du dessin au moment de la reconnaissance.
     var handwritingSignature = ""
+    /// Courbes de fonctions modifiables.
+    var functionCurves: [NoteFunctionCurve] = []
 
     init() {}
 
     private enum CodingKeys: String, CodingKey {
         case version, paper, drawing, pages, images, documents, documentText, handwrittenText, handwritingSignature
+        case functionCurves
     }
 
     init(from decoder: Decoder) throws {
@@ -87,6 +111,7 @@ nonisolated struct NoteFile: Codable, Sendable {
         documentText = try c.decodeIfPresent(String.self, forKey: .documentText) ?? ""
         handwrittenText = try c.decodeIfPresent(String.self, forKey: .handwrittenText) ?? ""
         handwritingSignature = try c.decodeIfPresent(String.self, forKey: .handwritingSignature) ?? ""
+        functionCurves = (try? c.decodeIfPresent([NoteFunctionCurve].self, forKey: .functionCurves)) ?? []
         if let pages = try c.decodeIfPresent([NotePage].self, forKey: .pages), !pages.isEmpty {
             self.pages = pages
         } else {

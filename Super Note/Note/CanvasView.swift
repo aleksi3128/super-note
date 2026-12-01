@@ -313,7 +313,10 @@ final class CanvasContainerView: UIView, UIPencilInteractionDelegate {
         if model.lassoSelection != nil {
             model.clearLassoSelection()
         }
-        model.selectImage(atViewPoint: point)
+        // Une courbe de fonction touchée s'ouvre en modification ; sinon une image.
+        if !model.selectCurve(atViewPoint: point) {
+            model.selectImage(atViewPoint: point)
+        }
     }
 
     @objc private func handleUndoTap() {
@@ -351,9 +354,11 @@ final class CanvasContainerView: UIView, UIPencilInteractionDelegate {
             case .ended:
                 lassoPoints = []
                 if recognizer.travelled < 8 {
-                    // Simple toucher : choisir une image, ou tout désélectionner.
+                    // Simple toucher : choisir une courbe ou une image, ou tout désélectionner.
                     model.clearLassoSelection()
-                    model.selectImage(atViewPoint: point)
+                    if !model.selectCurve(atViewPoint: point) {
+                        model.selectImage(atViewPoint: point)
+                    }
                 } else {
                     model.selectWithLasso(viewPolygon: points)
                     if model.lassoSelection != nil { feedback.pathCompleted(at: point) }
@@ -449,8 +454,10 @@ private final class CanvasGestureDelegate: NSObject, UIGestureRecognizerDelegate
             return model.inputMode != .draw
         }
         if recognizer === imageTap {
+            let point = recognizer.location(in: model.canvas.superview)
             return model.lassoSelection != nil
-                || (model.canSelectImages && model.image(atViewPoint: recognizer.location(in: model.canvas.superview)) != nil)
+                || (model.canSelectImages && model.image(atViewPoint: point) != nil)
+                || model.curveStroke(atViewPoint: point) != nil
         }
         return true
     }

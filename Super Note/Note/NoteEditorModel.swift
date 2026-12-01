@@ -47,6 +47,18 @@ final class NoteEditorModel: NSObject, PKCanvasViewDelegate {
         didSet { if selectedImageID != nil { publishViewport() } }
     }
 
+    /// Courbe de fonction en cours de modification.
+    private(set) var curveSelection: CurveSelection? {
+        didSet { if curveSelection != nil { publishViewport() } }
+    }
+
+    struct CurveSelection: Equatable {
+        var strokeIndex: Int
+        var curve: FunctionCurve
+        /// Transformation du trait (repère du tracé → note).
+        var transform: CGAffineTransform
+    }
+
     /// Traits et images entourés au lasso.
     private(set) var lassoSelection: LassoSelection? {
         didSet { if lassoSelection != nil { publishViewport() } }
@@ -144,6 +156,8 @@ final class NoteEditorModel: NSObject, PKCanvasViewDelegate {
         var drawing: PKDrawing
         var images: [NoteImage]
         var pages: [NotePage]
+        /// Paramètres des courbes de fonctions (voir `NoteFunctionCurve`).
+        var curves: [NoteFunctionCurve] = []
     }
 
     @ObservationIgnored private weak var store: LibraryStore?
@@ -159,6 +173,10 @@ final class NoteEditorModel: NSObject, PKCanvasViewDelegate {
     @ObservationIgnored private var isApplyingProgrammaticChange = false
     @ObservationIgnored private var evensWidth = false
     @ObservationIgnored private var imageEditStart: Snapshot?
+    @ObservationIgnored private var curveEditStart: Snapshot?
+    /// Date de création du trait pendant une modification de courbe : une
+    /// copie du trait (même date) garde ainsi ses propres paramètres.
+    @ObservationIgnored private var curveEditDate: Date?
 
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var recognitionTask: Task<Void, Never>?
@@ -228,7 +246,7 @@ final class NoteEditorModel: NSObject, PKCanvasViewDelegate {
         documentText = file.documentText
         handwrittenText = file.handwrittenText
         handwritingSignature = file.handwritingSignature
-        current = Snapshot(drawing: drawing, images: file.images, pages: file.pages)
+        current = Snapshot(drawing: drawing, images: file.images, pages: file.pages, curves: file.functionCurves)
         super.init()
 
         canvas.drawing = drawing
@@ -324,6 +342,7 @@ final class NoteEditorModel: NSObject, PKCanvasViewDelegate {
     private func restore(_ snapshot: Snapshot) {
         selectedImageID = nil
         lassoSelection = nil
+        curveSelection = nil
         recentDots.removeAll()
         setDrawing(snapshot.drawing)
         images = snapshot.images
@@ -500,7 +519,7 @@ final class NoteEditorModel: NSObject, PKCanvasViewDelegate {
         if page != currentPage { currentPage = page }
         let percent = Int((canvas.zoomScale * 100).rounded())
         if percent != zoomPercent { zoomPercent = percent }
-        if selectedImageID != nil || lassoSelection != nil { publishViewport() }
+        if selectedImageID != nil || lassoSelection != nil || curveSelection != nil { publishViewport() }
     }
 
     // MARK: - Zoom
@@ -606,6 +625,7 @@ final class NoteEditorModel: NSObject, PKCanvasViewDelegate {
         if lastTouchType == .pencil { lastPencilActivity = Date() }
         selectedImageID = nil
         lassoSelection = nil
+        curveSelection = nil
         onActivate?()
     }
 
@@ -745,6 +765,7 @@ final class NoteEditorModel: NSObject, PKCanvasViewDelegate {
 
     func selectImage(atViewPoint point: CGPoint) {
         selectedImageID = image(atViewPoint: point)
+        if selectedImageID != nil { curveSelection = nil }
     }
 
     /// Rectangle d'une image dans le repère du volet.
@@ -936,6 +957,9 @@ final class NoteEditorModel: NSObject, PKCanvasViewDelegate {
         file.documentText = documentText
         file.handwrittenText = handwrittenText
         file.handwritingSignature = handwritingSignature
+        // Seules les courbes dont le trait existe encore (ni effacé, ni gommé).
+        let strokes = canvas.drawing.strokes
+        file.functionCurves = current.curves.filter { record in strokes.contains(where: record.matches) }
         return file
     }
 
@@ -1158,6 +1182,7 @@ extension NoteEditorModel {
         let imageIDs = Set(images.filter { polygon.contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) }.map(\.id))
         let selection = makeSelection(strokeIndices: indices, imageIDs: imageIDs)
         lassoSelection = selection.isEmpty ? nil : selection
+        if lassoSelection != nil { curveSelection = nil }
     }
 
     func clearLassoSelection() {
@@ -1261,10 +1286,18 @@ extension NoteEditorModel {
         guard let start = transformStart else { return }
         transformStart = nil
         selectionPreview = nil
-        let moved = start.strokes.map { stroke -> PKStroke in
-            var stroke = stroke
-            stroke.transform = stroke.transform.concatenating(transform)
-            return stroke
+        // Agrandissement uniforme : la transformation du trait suffit (l'encre
+        // s'épaissit avec). Étirement : les points sont recalculés, pour que
+        // l'encre ne s'aplatisse pas dans un sens.
+        var curves = start.snapshot.curves
+        let stretched = !Self.isUniform(transform)
+        let moved = start.strokes.enumerated().map { index, stroke -> PKStroke in
+            guard stretched else {
+                var stroke = stroke
+                stroke.transform = stroke.transform.concatenating(transform)
+                return stroke
+            }
+            return Self.stretched(stroke, by: transform, index: index, curves: &curves)
         }
         let drawing = PKDrawing(strokes: start.remaining + moved)
         setDrawing(drawing)
@@ -1276,12 +1309,44 @@ extension NoteEditorModel {
         }
         current.drawing = drawing
         current.images = images
+        current.curves = curves
         let firstMoved = start.remaining.count
         lassoSelection = makeSelection(
             strokeIndices: Array(firstMoved..<(firstMoved + moved.count)),
             imageIDs: Set(start.imageFrames.keys)
         )
         if changed { markChanged() }
+    }
+
+    /// Même agrandissement en largeur et en hauteur (sans rotation).
+    nonisolated static func isUniform(_ t: CGAffineTransform) -> Bool {
+        let sx = hypot(t.a, t.b), sy = hypot(t.c, t.d)
+        return abs(sx - sy) <= max(sx, sy) * 1e-3
+    }
+
+    /// Le trait étiré par `transform` (en coordonnées de la note) : ses
+    /// points sont recalculés dans son propre repère, l'épaisseur suit la
+    /// moyenne des deux étirements. Une courbe de fonction reste une courbe
+    /// de la même famille ; elle prend une nouvelle date de création (une
+    /// copie non étirée garde ses propres paramètres).
+    nonisolated static func stretched(_ stroke: PKStroke, by transform: CGAffineTransform, index: Int, curves: inout [NoteFunctionCurve]) -> PKStroke {
+        let local = stroke.transform.concatenating(transform).concatenating(stroke.transform.inverted())
+        let thickness = sqrt(hypot(transform.a, transform.b) * hypot(transform.c, transform.d))
+        let points = stroke.path.map { point in
+            PKStrokePoint(
+                location: point.location.applying(local), timeOffset: point.timeOffset,
+                size: CGSize(width: max(0.5, point.size.width * thickness), height: max(0.5, point.size.height * thickness)),
+                opacity: point.opacity, force: point.force, azimuth: point.azimuth, altitude: point.altitude
+            )
+        }
+        let record = curves.first { $0.matches(stroke) }
+        let date = record == nil ? stroke.path.creationDate : Date().addingTimeInterval(Double(index) * 1e-3)
+        let path = PKStrokePath(controlPoints: points, creationDate: date)
+        let result = PKStroke(ink: stroke.ink, path: path, transform: stroke.transform, mask: stroke.mask)
+        if let curve = record?.curve.transformed(by: local) {
+            curves.append(NoteFunctionCurve(stroke: result, curve: curve))
+        }
+        return result
     }
 
     /// Remplace les traits sélectionnés (sans changer leur ordre).
@@ -1498,6 +1563,7 @@ extension NoteEditorModel {
         }
         lassoSelection = nil
         selectedImageID = nil
+        curveSelection = nil
         commit { snapshot in
             snapshot.drawing = PKDrawing(strokes: newStrokes)
             snapshot.images = newImages
@@ -1545,7 +1611,11 @@ extension NoteEditorModel {
         }
         let ink = PKInk(tool.inkType, color: tool.color)
         let raw = PKStroke(ink: ink, path: PKStrokePath(controlPoints: points, creationDate: .now))
-        guard let (shape, snapped) = ShapeRecognizer.recognize(raw) else { return false }
+        // Traits voisins : une pointe de flèche « > » s'accroche au bout de l'un d'eux.
+        let area = raw.renderBounds.insetBy(dx: -40, dy: -40)
+        let nearby = canvas.drawing.strokes.suffix(40).filter { $0.renderBounds.intersects(area) }
+        guard let recognition = ShapeRecognizer.recognize(raw, nearby: nearby) else { return false }
+        let (shape, snapped) = (recognition.shape, recognition.stroke)
 
         // Annule le trait en cours de PencilKit (le crayon est encore posé).
         shapeSnapDate = Date()
@@ -1554,9 +1624,14 @@ extension NoteEditorModel {
 
         commit { snapshot in
             snapshot.drawing = PKDrawing(strokes: snapshot.drawing.strokes + [snapped])
+            if let function = recognition.function {
+                snapshot.curves.append(NoteFunctionCurve(stroke: snapped, curve: function))
+            }
         }
         addPageIfWritingOnLastPage()
-        gestureFeedback = GestureFeedback(text: shape.title, symbol: "scribble.variable")
+        // Une fonction s'annonce avec son équation (dans le repère de la courbe).
+        let text = recognition.function.map { "\(shape.title) · \($0.equation)" } ?? shape.title
+        gestureFeedback = GestureFeedback(text: text, symbol: shape.symbol)
         return true
     }
 
@@ -1591,5 +1666,159 @@ extension NoteEditorModel {
         let lower = PKInkingTool.InkType.monoline.validWidthRange.lowerBound
         let millimeters = (width - lower) / 1.25 + 0.3
         return millimeters * NoteLayout.pointsPerMillimeter
+    }
+}
+
+// MARK: - Courbes de fonctions
+
+extension NoteEditorModel {
+    var canSelectCurves: Bool { !current.curves.isEmpty }
+
+    /// Paramètres de la courbe dont ce trait est le graphe.
+    private func functionCurve(of stroke: PKStroke) -> FunctionCurve? {
+        current.curves.last { $0.matches(stroke) }?.curve
+    }
+
+    /// Le trait d'une courbe de fonction sous ce point du volet (le plus haut).
+    func curveStroke(atViewPoint point: CGPoint) -> Int? {
+        guard canSelectCurves else { return nil }
+        let p = contentPoint(fromViewPoint: point)
+        let tolerance = 16 / max(canvas.zoomScale, 0.01)
+        let strokes = canvas.drawing.strokes
+        for index in strokes.indices.reversed() {
+            let stroke = strokes[index]
+            guard stroke.renderBounds.insetBy(dx: -tolerance, dy: -tolerance).contains(p),
+                  functionCurve(of: stroke) != nil else { continue }
+            if stroke.path.contains(where: { hypot($0.location.applying(stroke.transform).x - p.x,
+                                                  $0.location.applying(stroke.transform).y - p.y) < tolerance }) {
+                return index
+            }
+        }
+        return nil
+    }
+
+    /// Toucher une courbe de fonction la sélectionne pour la modifier.
+    @discardableResult
+    func selectCurve(atViewPoint point: CGPoint) -> Bool {
+        guard let index = curveStroke(atViewPoint: point) else {
+            curveSelection = nil
+            return false
+        }
+        return selectCurve(strokeIndex: index)
+    }
+
+    @discardableResult
+    func selectCurve(strokeIndex index: Int) -> Bool {
+        let strokes = canvas.drawing.strokes
+        guard strokes.indices.contains(index), let curve = functionCurve(of: strokes[index]) else { return false }
+        lassoSelection = nil
+        selectedImageID = nil
+        curveSelection = CurveSelection(strokeIndex: index, curve: curve, transform: strokes[index].transform)
+        return true
+    }
+
+    func deselectCurve() {
+        endCurveEdit()
+        curveSelection = nil
+    }
+
+    /// Le seul trait sélectionné au lasso, s'il est une courbe de fonction.
+    var lassoCurveStrokeIndex: Int? {
+        guard let selection = lassoSelection, selection.imageIDs.isEmpty, selection.strokeIndices.count == 1,
+              let index = selection.strokeIndices.first, canvas.drawing.strokes.indices.contains(index),
+              functionCurve(of: canvas.drawing.strokes[index]) != nil else { return nil }
+        return index
+    }
+
+    func editLassoCurve() {
+        guard let index = lassoCurveStrokeIndex else { return }
+        selectCurve(strokeIndex: index)
+    }
+
+    // Modification en direct : `beginCurveEdit`, des `setSelectedCurve`,
+    // puis `endCurveEdit` (une seule étape d'annulation).
+
+    func beginCurveEdit() {
+        guard curveSelection != nil, curveEditStart == nil else { return }
+        curveEditStart = current
+        curveEditDate = Date()
+    }
+
+    /// Redessine le trait de la courbe sélectionnée avec ces paramètres.
+    func setSelectedCurve(_ curve: FunctionCurve) {
+        guard var selection = curveSelection, curve.isValid else { return }
+        let standalone = curveEditStart == nil
+        if standalone { beginCurveEdit() }
+        defer { if standalone { endCurveEdit() } }
+        var strokes = canvas.drawing.strokes
+        guard strokes.indices.contains(selection.strokeIndex) else { return }
+        let old = strokes[selection.strokeIndex]
+        guard let new = ShapeRecognizer.redrawn(old, as: curve, creationDate: curveEditDate ?? Date()) else { return }
+        strokes[selection.strokeIndex] = new
+        let drawing = PKDrawing(strokes: strokes)
+        setDrawing(drawing)
+        current.drawing = drawing
+        // L'ancienne version n'a plus de trait (sauf une copie) : son
+        // enregistrement disparaît.
+        current.curves.removeAll { record in record.matches(old) && !strokes.contains(where: record.matches) }
+        current.curves.append(NoteFunctionCurve(stroke: new, curve: curve))
+        selection.curve = curve
+        curveSelection = selection
+    }
+
+    func endCurveEdit() {
+        guard let start = curveEditStart else { return }
+        curveEditStart = nil
+        curveEditDate = nil
+        guard start.curves != current.curves else { return }
+        recentDots.removeAll()
+        pushUndo(start)
+        markChanged()
+    }
+
+    /// Change le type de la courbe : la nouvelle famille est ajustée sur le
+    /// tracé actuel.
+    func changeSelectedCurveFamily(_ family: FunctionCurve.Family) {
+        guard let selection = curveSelection, selection.curve.family != family else { return }
+        let points = selection.curve.points(spacing: 2)
+        guard var fit = FunctionFitter.fit(points, family: family, unit: selection.curve.unit)?.curve else { return }
+        fit.unit = selection.curve.unit
+        setSelectedCurve(fit)
+    }
+
+    func canChangeSelectedCurve(to family: FunctionCurve.Family) -> Bool {
+        guard let selection = curveSelection else { return false }
+        return family == selection.curve.family
+            || FunctionFitter.fit(selection.curve.points(spacing: 4), family: family, unit: selection.curve.unit) != nil
+    }
+
+    func deleteSelectedCurve() {
+        guard let selection = curveSelection else { return }
+        endCurveEdit()
+        curveSelection = nil
+        commit { snapshot in
+            var strokes = snapshot.drawing.strokes
+            guard strokes.indices.contains(selection.strokeIndex) else { return }
+            strokes.remove(at: selection.strokeIndex)
+            snapshot.drawing = PKDrawing(strokes: strokes)
+        }
+    }
+
+    // Repères : tracé de la courbe ↔ volet.
+
+    /// Point du volet correspondant à un point du tracé de la courbe.
+    func viewPoint(ofCurvePoint p: CGPoint, transform: CGAffineTransform) -> CGPoint {
+        let q = p.applying(transform)
+        return CGPoint(x: q.x * viewport.zoom - viewport.offset.x, y: q.y * viewport.zoom - viewport.offset.y)
+    }
+
+    /// Abscisse locale (u) de la courbe sélectionnée sous un point du volet.
+    func curveAbscissa(atViewPoint point: CGPoint) -> Double? {
+        guard let selection = curveSelection else { return nil }
+        let q = CGPoint(
+            x: (point.x + viewport.offset.x) / max(viewport.zoom, 0.01),
+            y: (point.y + viewport.offset.y) / max(viewport.zoom, 0.01)
+        )
+        return selection.curve.coordinates(of: q.applying(selection.transform.inverted())).u
     }
 }
