@@ -178,28 +178,41 @@ final class Deployer {
         defer { try? log?.close() }
         Shell.write("\n===== \(Date().formatted(date: .abbreviated, time: .standard)) — mise à jour vers \(device.name) =====\n", to: log)
 
-        // Profil gratuit de plus de 20 h : on retire celui en cache, Xcode en
-        // obtient alors un neuf, valable 7 jours à partir de maintenant. Avec
+        // Profil gratuit de plus de 20 h : on met de côté celui en cache, Xcode
+        // en obtient alors un neuf, valable 7 jours à partir de maintenant. Avec
         // une mise à jour par jour, l'expiration recule donc chaque jour.
+        var setAside: [Profiles.SetAside] = []
         if let created = Profiles.creation(ofApp: Config.builtApp),
            Date().timeIntervalSince(created) > Config.renewProfileAfter {
-            let removed = Profiles.removeCached(for: Config.bundleID)
-            Shell.write("Profil créé le \(created.formatted()) : \(removed) profil(s) en cache retiré(s) pour le renouveler.\n", to: log)
+            setAside = Profiles.setAsideCached(for: Config.bundleID)
+            Shell.write("Profil créé le \(created.formatted()) : \(setAside.count) profil(s) en cache mis de côté pour le renouveler.\n", to: log)
         }
 
         phase = .building
-        let build = await Shell.run("/usr/bin/xcodebuild", [
-            "-project", Config.projectPath,
-            "-scheme", Config.scheme,
-            "-configuration", "Debug",
-            "-destination", "generic/platform=iOS",
-            "-derivedDataPath", Config.derivedData.path,
-            "-allowProvisioningUpdates",
-            "build",
-        ], log: log)
+        var build = await self.build(allowProvisioningUpdates: true, log: log)
+        var accountMissing = Self.isAccountError(build.lastLines)
+        if build.status != 0 {
+            // Renouvellement impossible (compte Apple déconnecté de Xcode…) :
+            // on remet l'ancien profil, encore valable, et on compile avec.
+            if !setAside.isEmpty {
+                Profiles.restore(setAside)
+                Shell.write("Échec du renouvellement : ancien profil remis en place.\n", to: log)
+            }
+            if accountMissing {
+                build = await self.build(allowProvisioningUpdates: false, log: log)
+            }
+        } else {
+            Profiles.discard(setAside)
+        }
         guard build.status == 0 else {
-            fail("La compilation a échoué.", detail: build.lastLines)
+            accountMissing = accountMissing || Self.isAccountError(build.lastLines)
+            fail(accountMissing
+                 ? "Compte Apple déconnecté de Xcode. Ouvre Xcode › Réglages › Comptes et reconnecte-toi."
+                 : "La compilation a échoué.", detail: build.lastLines)
             return
+        }
+        if accountMissing {
+            Shell.write("Compilé avec l'ancien profil : reconnecte le compte Apple dans Xcode pour le renouveler.\n", to: log)
         }
 
         phase = .installing
@@ -225,6 +238,23 @@ final class Deployer {
         lastFailure = nil
         lastError = nil
         Shell.write("Mise à jour réussie.\n", to: log)
+    }
+
+    private func build(allowProvisioningUpdates: Bool, log: FileHandle?) async -> Shell.Result {
+        var arguments = [
+            "-project", Config.projectPath,
+            "-scheme", Config.scheme,
+            "-configuration", "Debug",
+            "-destination", "generic/platform=iOS",
+            "-derivedDataPath", Config.derivedData.path,
+        ]
+        if allowProvisioningUpdates { arguments.append("-allowProvisioningUpdates") }
+        arguments.append("build")
+        return await Shell.run("/usr/bin/xcodebuild", arguments, log: log)
+    }
+
+    nonisolated static func isAccountError(_ output: String) -> Bool {
+        output.contains("No Accounts") || output.contains("Invalid credentials in keychain")
     }
 
     private func fail(_ message: String, detail: String) {
@@ -307,24 +337,50 @@ enum Profiles {
         decode(app.appending(path: "embedded.mobileprovision"))?["CreationDate"] as? Date
     }
 
-    /// Supprime les profils en cache de cette app, pour forcer leur renouvellement.
-    static func removeCached(for bundleID: String) -> Int {
-        let home = FileManager.default.homeDirectoryForCurrentUser
+    struct SetAside {
+        var original: URL
+        var backup: URL
+    }
+
+    private static var backupFolder: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Library/Application Support/SuperNoteDeployer/ProfileBackup")
+    }
+
+    /// Déplace les profils en cache de cette app hors de portée de Xcode, pour
+    /// forcer leur renouvellement ; `restore` les remet si celui-ci échoue.
+    static func setAsideCached(for bundleID: String) -> [SetAside] {
+        let manager = FileManager.default
+        let home = manager.homeDirectoryForCurrentUser
         let folders = [
             home.appending(path: "Library/Developer/Xcode/UserData/Provisioning Profiles"),
             home.appending(path: "Library/MobileDevice/Provisioning Profiles"),
         ]
-        var removed = 0
+        try? manager.createDirectory(at: backupFolder, withIntermediateDirectories: true)
+        var moved: [SetAside] = []
         for folder in folders {
-            let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            let files = (try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
             for file in files where file.pathExtension == "mobileprovision" {
                 let entitlements = decode(file)?["Entitlements"] as? [String: Any]
                 guard let identifier = entitlements?["application-identifier"] as? String,
                       identifier.hasSuffix("." + bundleID) else { continue }
-                if (try? FileManager.default.removeItem(at: file)) != nil { removed += 1 }
+                let backup = backupFolder.appending(path: UUID().uuidString + ".mobileprovision")
+                if (try? manager.moveItem(at: file, to: backup)) != nil {
+                    moved.append(SetAside(original: file, backup: backup))
+                }
             }
         }
-        return removed
+        return moved
+    }
+
+    static func restore(_ items: [SetAside]) {
+        for item in items where !FileManager.default.fileExists(atPath: item.original.path) {
+            try? FileManager.default.moveItem(at: item.backup, to: item.original)
+        }
+    }
+
+    static func discard(_ items: [SetAside]) {
+        for item in items { try? FileManager.default.removeItem(at: item.backup) }
     }
 
     /// Un .mobileprovision est un plist signé (CMS) : `security cms -D` le décode.
