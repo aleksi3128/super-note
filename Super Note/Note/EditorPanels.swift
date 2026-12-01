@@ -92,6 +92,8 @@ struct LassoSelectionOverlay: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .onGeometryChange(for: CGSize.self) { $0.size } action: { containerSize = $0 }
+            // Le modèle des formules se charge pendant qu'on choisit l'action.
+            .onAppear { MathRecognizer.shared.warmUp() }
         }
     }
 
@@ -140,6 +142,8 @@ struct LassoSelectionOverlay: View {
             if hasInk {
                 barButton("Texte", systemImage: "character.cursor.ibeam", showsTitle: showsTitles,
                           accessibilityTitle: "Convertir en texte", action: onRecognize)
+                barButton("Formule", systemImage: "x.squareroot", showsTitle: showsTitles,
+                          accessibilityTitle: "Lire la formule") { model.readSelectedFormula() }
             }
             if canSend {
                 barButton("Vers « \(otherTitle ?? "l'autre note") »", systemImage: "arrow.right.doc.on.clipboard",

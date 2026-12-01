@@ -393,3 +393,105 @@ nonisolated indirect enum MathExpression: Equatable, Sendable, CustomStringConve
         }
     }
 }
+
+// MARK: - Depuis LaTeX
+
+extension MathExpression {
+    /// Lit une fonction écrite en LaTeX (sortie de la reconnaissance des
+    /// formules) : \frac, \sqrt, ^{…}, \sin, \left( … \right), \cdot…
+    static func parse(latex: String) throws(ParseError) -> MathExpression {
+        var reader = LaTeXReader(Array(latex))
+        let plain = try reader.convert(until: nil)
+        return try parse(plain)
+    }
+
+    private struct LaTeXReader {
+        let chars: [Character]
+        var i = 0
+
+        init(_ chars: [Character]) { self.chars = chars }
+
+        private static let functions: [String: String] = [
+            "sin": "sin", "cos": "cos", "tan": "tan", "arcsin": "asin", "arccos": "acos", "arctan": "atan",
+            "sinh": "sinh", "cosh": "cosh", "tanh": "tanh", "exp": "exp", "ln": "ln", "log": "log",
+        ]
+        /// Commandes de mise en forme : on garde leur contenu.
+        private static let styles: Set<String> = ["mathrm", "mathbf", "mathit", "boldsymbol", "operatorname", "text", "mathsf", "textrm", "mathbb", "bm"]
+        /// Espaces, tailles et délimiteurs « décoratifs » : ignorés.
+        private static let ignored: Set<String> = ["left", "right", "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr",
+                                                   "displaystyle", "textstyle", ",", ";", ":", "!", " ", "quad", "qquad"]
+
+        mutating func convert(until closing: Character?) throws(ParseError) -> String {
+            var out = ""
+            while i < chars.count {
+                let c = chars[i]
+                if let closing, c == closing { i += 1; return out }
+                switch c {
+                case "{": i += 1; out += "(" + (try convert(until: "}")) + ")"
+                case "}": throw ParseError(message: "Accolade fermante en trop.")
+                case "\\": out += try command()
+                case "^": i += 1; out += "^" + (try group())
+                case "_": throw ParseError(message: "Les indices (x₀…) ne se tracent pas.")
+                case "&": throw ParseError(message: "Un tableau ou une matrice ne se trace pas.")
+                default: i += 1; out.append(c.isWhitespace ? " " : c)
+                }
+            }
+            if closing != nil { throw ParseError(message: "Accolade non fermée.") }
+            return out
+        }
+
+        /// Un argument : {…} ou un seul caractère (ou une commande).
+        mutating func group() throws(ParseError) -> String {
+            while i < chars.count, chars[i].isWhitespace { i += 1 }
+            guard i < chars.count else { throw ParseError(message: "Argument manquant.") }
+            if chars[i] == "{" { i += 1; return "(" + (try convert(until: "}")) + ")" }
+            if chars[i] == "\\" { return "(" + (try command()) + ")" }
+            defer { i += 1 }
+            return String(chars[i])
+        }
+
+        mutating func command() throws(ParseError) -> String {
+            i += 1 // « \ »
+            guard i < chars.count else { return "" }
+            var name = ""
+            if chars[i].isLetter {
+                while i < chars.count, chars[i].isLetter { name.append(chars[i]); i += 1 }
+            } else {
+                name = String(chars[i])
+                i += 1
+            }
+            if Self.ignored.contains(name) {
+                // \left. : délimiteur invisible.
+                if (name == "left" || name == "right"), i < chars.count, chars[i] == "." { i += 1 }
+                return ""
+            }
+            if let function = Self.functions[name] { return " \(function) " }
+            if Self.styles.contains(name) {
+                let content = try group()
+                return content.hasPrefix("(") && content.hasSuffix(")") ? String(content.dropFirst().dropLast()) : content
+            }
+            switch name {
+            case "frac", "dfrac", "tfrac":
+                let numerator = try group(), denominator = try group()
+                return "(\(numerator)/\(denominator))"
+            case "sqrt":
+                while i < chars.count, chars[i].isWhitespace { i += 1 }
+                if i < chars.count, chars[i] == "[" {
+                    i += 1
+                    let index = try convert(until: "]")
+                    return "((\(try group()))^(1/(\(index))))"
+                }
+                return "√(\(try group()))"
+            case "cdot", "times", "ast": return "*"
+            case "div": return "/"
+            case "pi": return "π"
+            case "{", "lbrace": return "("
+            case "}", "rbrace": return ")"
+            case "vert", "lvert", "rvert", "|": return "|"
+            case "lparen": return "("
+            case "rparen": return ")"
+            default: throw ParseError(message: "« \\\(name) » ne se trace pas.")
+            }
+        }
+    }
+}

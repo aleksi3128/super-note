@@ -317,6 +317,11 @@ struct NotePaneView: View {
                     }
                 }
                 .overlay {
+                    if model.formula != nil {
+                        FormulaBubble(model: model)
+                    }
+                }
+                .overlay {
                     if model.lassoSelection != nil {
                         LassoSelectionOverlay(
                             model: model,

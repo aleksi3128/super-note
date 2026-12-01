@@ -47,6 +47,18 @@ final class NoteEditorModel: NSObject, PKCanvasViewDelegate {
         didSet { if selectedImageID != nil { publishViewport() } }
     }
 
+    /// Formule manuscrite en cours de lecture, affichée près de l'encre.
+    var formula: FormulaReading?
+
+    struct FormulaReading: Equatable, Identifiable {
+        let id = UUID()
+        /// Encre lue, en coordonnées de la note.
+        var bounds: CGRect
+        var latex: String?
+        var error: String?
+        var isReading: Bool { latex == nil && error == nil }
+    }
+
     /// Courbe de fonction en cours de modification.
     private(set) var curveSelection: CurveSelection? {
         didSet { if curveSelection != nil { publishViewport() } }
@@ -521,7 +533,7 @@ final class NoteEditorModel: NSObject, PKCanvasViewDelegate {
         if page != currentPage { currentPage = page }
         let percent = Int((canvas.zoomScale * 100).rounded())
         if percent != zoomPercent { zoomPercent = percent }
-        if selectedImageID != nil || lassoSelection != nil || curveSelection != nil { publishViewport() }
+        if selectedImageID != nil || lassoSelection != nil || curveSelection != nil || formula != nil { publishViewport() }
     }
 
     // MARK: - Zoom
@@ -1907,7 +1919,7 @@ extension NoteEditorModel {
     /// morceaux séparés par une discontinuité (tan, 1/x) sont des traits
     /// distincts, chacun modifiable. Le plus long est ensuite sélectionné.
     @discardableResult
-    func plotFunction(_ formula: MathExpression, from: Double, to: Double, axes: Bool) -> Bool {
+    func plotFunction(_ formula: MathExpression, from: Double, to: Double, axes: Bool, at origin: CGPoint? = nil) -> Bool {
         guard to > from else { return false }
         let tool = canvas.tool as? PKInkingTool ?? PKInkingTool(.monoline, color: .black, width: 0.75)
         let size = referencePointSize(for: tool)
@@ -1916,7 +1928,7 @@ extension NoteEditorModel {
             path: PKStrokePath(controlPoints: [PKStrokePoint(location: .zero, timeOffset: 0, size: size, opacity: 1, force: 1,
                                                              azimuth: 0, altitude: .pi / 2)], creationDate: .now)
         )
-        let center = visibleCenter
+        let center = origin ?? visibleCenter
         let curve = FunctionCurve(family: .expression, origin: center, amplitude: 1, formula: formula, start: from, end: to)
         // Hauteur tracée : au plus la moitié de l'écran visible de chaque côté, et 12 cm.
         let halfHeight = Double(canvas.bounds.height / max(canvas.zoomScale, 0.01) / 2 / curve.unit)
@@ -1965,5 +1977,79 @@ extension NoteEditorModel {
         curve.formula = formula
         curve.amplitude = 1
         setSelectedCurve(curve)
+    }
+}
+
+// MARK: - Formules manuscrites
+
+extension NoteEditorModel {
+    /// Lit la formule entourée au lasso (sur l'appareil) ; le résultat
+    /// s'affiche sous l'encre, qui reste telle quelle.
+    func readSelectedFormula() {
+        guard let selection = lassoSelection, !selection.strokeIndices.isEmpty else { return }
+        let strokes = selection.strokeIndices.filter(canvas.drawing.strokes.indices.contains).map { canvas.drawing.strokes[$0] }
+        // Encre noire sur blanc, quelle que soit sa couleur, avec une marge.
+        let black = strokes.map { PKStroke(ink: PKInk($0.ink.inkType, color: .black), path: $0.path, transform: $0.transform, mask: $0.mask) }
+        let drawing = PKDrawing(strokes: black)
+        let bounds = drawing.bounds
+        guard !bounds.isNull, bounds.width > 4 || bounds.height > 4 else { return }
+        let margin = max(bounds.width, bounds.height) * 0.06 + 6
+        let rect = bounds.insetBy(dx: -margin, dy: -margin)
+        let scale = min(3, 900 / max(rect.width, rect.height))
+        let ink = NoteRenderer.inkImage(drawing, rect: rect, scale: scale)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.opaque = true
+        let image = UIGraphicsImageRenderer(size: rect.size, format: format).image { context in
+            UIColor.white.setFill()
+            context.fill(CGRect(origin: .zero, size: rect.size))
+            ink.draw(in: CGRect(origin: .zero, size: rect.size))
+        }
+        lassoSelection = nil
+        let reading = FormulaReading(bounds: selection.bounds)
+        formula = reading
+        publishViewport()
+        guard let cgImage = image.cgImage else {
+            formula?.error = MathRecognizer.Failure.unreadableOutput.localizedDescription
+            return
+        }
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<String, Error> in
+                Result { try MathRecognizer.shared.recognize(cgImage) }
+            }.value
+            guard let self, self.formula?.id == reading.id else { return }
+            switch result {
+            case .success(let latex) where !latex.isEmpty: self.formula?.latex = latex
+            case .success: self.formula?.error = MathRecognizer.Failure.unreadableOutput.localizedDescription
+            case .failure(let error): self.formula?.error = error.localizedDescription
+            }
+        }
+    }
+
+    func closeFormula() {
+        formula = nil
+    }
+
+    /// Insère la formule mise en forme (image) juste sous l'encre lue.
+    func insertFormulaImage(_ image: UIImage) {
+        guard let reading = formula else { return }
+        let center = CGPoint(x: reading.bounds.midX, y: reading.bounds.maxY + 12 + image.size.height / 2)
+        formula = nil
+        insertImage(image, at: center)
+        selectedImageID = nil
+    }
+
+    /// Trace la fonction lue (« y = … ») à côté de l'encre.
+    func plotFormula(_ expression: MathExpression) {
+        guard let reading = formula else { return }
+        formula = nil
+        // Sous l'encre : l'origine à 6 cm sous la formule.
+        let origin = CGPoint(x: reading.bounds.midX, y: reading.bounds.maxY + 6 * FunctionCurve.centimeter)
+        plotFunction(expression, from: -5, to: 5, axes: true, at: origin)
+    }
+
+    /// Position de l'encre lue, en coordonnées du volet.
+    func formulaViewRect() -> CGRect? {
+        formula.map { viewRect(for: $0.bounds) }
     }
 }
