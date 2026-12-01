@@ -35,7 +35,7 @@ nonisolated enum FunctionFitter {
     /// valeurs rondes si elle l'est presque autant. S'il n'est pas accepté,
     /// le suivant de la famille (du plus fidèle au moins fidèle).
     static func bestPerFamily(_ fits: [Fit], accepting ok: (Fit) -> Bool = { _ in true }) -> [Fit] {
-        Family.allCases.compactMap { family in
+        Family.fittable.compactMap { family in
             let mine = fits.filter { $0.curve.family == family }.sorted { $0.mean < $1.mean }
             guard let best = mine.first else { return nil }
             let preferred = mine.first { $0.nice && Fit.prefersNice($0, over: best) }
@@ -48,7 +48,7 @@ nonisolated enum FunctionFitter {
     /// même trait serait à la fois y = ln x et x = eʸ, y = √x et x = y².
     static func fits(_ points: [CGPoint], unit: CGFloat = FunctionCurve.centimeter) -> [Fit] {
         guard let samples = Samples(points, axis: .horizontal) ?? Samples(points, axis: .vertical) else { return [] }
-        return Family.allCases.flatMap { candidates(samples, points: points, family: $0, unit: unit) }
+        return Family.fittable.flatMap { candidates(samples, points: points, family: $0, unit: unit) }
     }
 
     /// Le meilleur graphe d'une famille imposée (changement de type d'une
@@ -72,6 +72,10 @@ nonisolated enum FunctionFitter {
         case .exponential: candidates = exponential(s, unit: unit).map { [Candidate(curve: $0, freedom: 3)] } ?? []
         case .logarithm: candidates = asymptotic(s, unit: unit, family: .logarithm).map { [Candidate(curve: $0, freedom: 3)] } ?? []
         case .hyperbola: candidates = asymptotic(s, unit: unit, family: .hyperbola).map { [Candidate(curve: $0, freedom: 3)] } ?? []
+        case .gaussian: candidates = bell(s, unit: unit, family: .gaussian).map { [Candidate(curve: $0, freedom: 4)] } ?? []
+        case .sigmoid: candidates = bell(s, unit: unit, family: .sigmoid).map { [Candidate(curve: $0, freedom: 4)] } ?? []
+        case .damped: candidates = damped(s, unit: unit).map { [Candidate(curve: $0, freedom: 5)] } ?? []
+        case .expression: candidates = []
         }
         return candidates.compactMap { c in
             var fit = evaluate(c.curve, freedom: c.freedom, on: points)
@@ -106,7 +110,7 @@ nonisolated enum FunctionFitter {
         /// X des extrémités, dans l'ordre du tracé.
         let first: Double, last: Double
 
-        init?(_ points: [CGPoint], axis: Axis, maxCount: Int = 160) {
+        init?(_ points: [CGPoint], axis: Axis, maxCount: Int = 110) {
             guard points.count >= 8 else { return nil }
             self.axis = axis
             let ts = points.map { Double(axis == .horizontal ? $0.x : -$0.y) }
@@ -151,9 +155,13 @@ nonisolated enum FunctionFitter {
 
     /// Y ≈ a·g + c (pondéré) : coefficients et somme des carrés des écarts.
     private static func linear(_ s: Samples, _ g: [Double]) -> (a: Double, c: Double, sse: Double)? {
+        linear(s, count: g.count) { g[$0] }
+    }
+
+    private static func linear(_ s: Samples, count: Int, _ g: (Int) -> Double) -> (a: Double, c: Double, sse: Double)? {
         var sw = 0.0, sg = 0.0, sgg = 0.0, sy = 0.0, sgy = 0.0, syy = 0.0
-        for i in s.X.indices {
-            let w = s.W[i], gi = g[i], yi = s.Y[i]
+        for i in 0..<count {
+            let w = s.W[i], gi = g(i), yi = s.Y[i]
             sw += w; sg += w * gi; sgg += w * gi * gi
             sy += w * yi; sgy += w * gi * yi; syy += w * yi * yi
         }
@@ -166,23 +174,30 @@ nonisolated enum FunctionFitter {
         return (a, c, sse)
     }
 
-    /// Y ≈ a·g₁ + b·g₂ + c (pondéré).
+    /// Y ≈ a·g₁ + b·g₂ + c (pondéré). Sommes accumulées une à une, sans
+    /// tableau intermédiaire : cette fonction est appelée des milliers de fois.
     private static func linear(_ s: Samples, _ g1: [Double], _ g2: [Double]) -> (a: Double, b: Double, c: Double, sse: Double)? {
-        var m = [[Double]](repeating: [0, 0, 0], count: 3)
-        var r = [0.0, 0.0, 0.0]
-        var syy = 0.0
-        for i in s.X.indices {
-            let w = s.W[i], v = [g1[i], g2[i], 1.0], y = s.Y[i]
-            for j in 0..<3 {
-                r[j] += w * v[j] * y
-                for k in j..<3 { m[j][k] += w * v[j] * v[k] }
-            }
-            syy += w * y * y
+        linear(s, count: g1.count) { (g1[$0], g2[$0]) }
+    }
+
+    private static func linear(_ s: Samples, count: Int, _ g: (Int) -> (Double, Double)) -> (a: Double, b: Double, c: Double, sse: Double)? {
+        var m00 = 0.0, m01 = 0.0, m02 = 0.0, m11 = 0.0, m12 = 0.0, m22 = 0.0
+        var r0 = 0.0, r1 = 0.0, r2 = 0.0, syy = 0.0
+        for i in 0..<count {
+            let w = s.W[i], y = s.Y[i]
+            let (u, v) = g(i)
+            let wu = w * u, wv = w * v
+            m00 += wu * u; m01 += wu * v; m02 += wu; m11 += wv * v; m12 += wv; m22 += w
+            r0 += wu * y; r1 += wv * y; r2 += w * y; syy += w * y * y
         }
-        for j in 0..<3 { for k in 0..<j { m[j][k] = m[k][j] } }
-        guard let x = ShapeGeometry.solve3(m, r), x.allSatisfy(\.isFinite) else { return nil }
-        let sse = max(syy - x[0] * r[0] - x[1] * r[1] - x[2] * r[2], 0)
-        return (x[0], x[1], x[2], sse)
+        // Cramer, comme `ShapeGeometry.solve3`, sans tableaux.
+        let det = m00 * (m11 * m22 - m12 * m12) - m01 * (m01 * m22 - m12 * m02) + m02 * (m01 * m12 - m11 * m02)
+        guard abs(det) > 1e-12 else { return nil }
+        let a = (r0 * (m11 * m22 - m12 * m12) - m01 * (r1 * m22 - m12 * r2) + m02 * (r1 * m12 - m11 * r2)) / det
+        let b = (m00 * (r1 * m22 - m12 * r2) - r0 * (m01 * m22 - m12 * m02) + m02 * (m01 * r2 - r1 * m02)) / det
+        let c = (m00 * (m11 * r2 - r1 * m12) - m01 * (m01 * r2 - r1 * m02) + r0 * (m01 * m12 - m11 * m02)) / det
+        guard a.isFinite, b.isFinite, c.isFinite else { return nil }
+        return (a, b, c, max(syy - a * r0 - b * r1 - c * r2, 0))
     }
 
     /// Minimum d'une fonction d'une variable sur [lo, hi] (section dorée).
@@ -212,7 +227,7 @@ nonisolated enum FunctionFitter {
     /// Y = a·cos(wX) + b·sin(wX) + c, de 0,6 à 16 périodes sur le trait.
     private static func sinusoid(_ s: Samples, unit: CGFloat) -> [Candidate] {
         func sse(_ w: Double) -> Double {
-            linear(s, s.X.map { cos(w * $0) }, s.X.map { sin(w * $0) })?.sse ?? .infinity
+            linear(s, count: s.X.count) { (cos(w * s.X[$0]), sin(w * s.X[$0])) }?.sse ?? .infinity
         }
         var best = (w: 0.0, sse: Double.infinity)
         // Pulsation w = π·P pour P périodes sur X ∈ [−1, 1].
@@ -281,7 +296,11 @@ nonisolated enum FunctionFitter {
         // Plus loin, la courbe imiterait une exponentielle.
         func sse(_ h: Double, _ n: Double, odd: Bool) -> Double {
             guard allowed(n), abs(h) <= 1.06 else { return .infinity }
-            return linear(s, basis(h, n, odd: odd))?.sse ?? .infinity
+            return linear(s, count: s.X.count) { i in
+                let d = s.X[i] - h
+                let m = pow(max(abs(d), 1e-12), n)
+                return odd && d < 0 ? -m : m
+            }?.sse ?? .infinity
         }
         func curve(h: Double, n: Double, odd: Bool) -> FunctionCurve? {
             guard let r = linear(s, basis(h, n, odd: odd)) else { return nil }
@@ -297,10 +316,10 @@ nonisolated enum FunctionFitter {
 
         // Forme paire |X − h|ⁿ : grille sur (h, n), puis recherche par motifs.
         var best = (h: 0.0, n: 2.0, sse: Double.infinity)
-        for h in stride(from: -1.05, through: 1.05, by: 0.05) {
+        for h in stride(from: -1.05, through: 1.05, by: 0.1) {
             let logs = s.X.map { log(max(abs($0 - h), 1e-12)) }
             for n in exponents {
-                if let e = linear(s, logs.map { exp(n * $0) })?.sse, e < best.sse { best = (h, n, e) }
+                if let e = linear(s, count: logs.count, { exp(n * logs[$0]) })?.sse, e < best.sse { best = (h, n, e) }
             }
         }
         var result: [Candidate] = []
@@ -351,7 +370,7 @@ nonisolated enum FunctionFitter {
     /// Y = a·e^(kX) + c, la courbure variant nettement d'un bout à l'autre.
     private static func exponential(_ s: Samples, unit: CGFloat) -> FunctionCurve? {
         func sse(_ k: Double) -> Double {
-            linear(s, s.X.map { exp(k * $0) })?.sse ?? .infinity
+            linear(s, count: s.X.count) { exp(k * s.X[$0]) }?.sse ?? .infinity
         }
         let magnitudes = logSpace(0.6, 7, count: 50)
         var best = (k: 0.0, sse: Double.infinity)
@@ -386,7 +405,11 @@ nonisolated enum FunctionFitter {
         /// side = −1 : asymptote à gauche (h = −1 − d) ; +1 : à droite.
         func sse(_ side: Double, _ logDistance: Double) -> Double {
             let h = side * (1 + exp(logDistance))
-            return linear(s, g(h))?.sse ?? .infinity
+            let logarithm = family == .logarithm
+            return linear(s, count: s.X.count) { i in
+                let d = s.X[i] - h
+                return logarithm ? log(abs(d)) : 1 / d
+            }?.sse ?? .infinity
         }
         var best = (side: 0.0, logDistance: 0.0, sse: Double.infinity)
         for side in [-1.0, 1.0] {
@@ -417,5 +440,101 @@ nonisolated enum FunctionFitter {
             start: (s.first - h) * L / U, end: (s.last - h) * L / U
         )
         return curve
+    }
+
+    // MARK: - Gaussienne et sigmoïde
+
+    /// Y = a·g((X − h)/w) + c, avec g(z) = e^(−z²/2) (cloche, largeur w = σ)
+    /// ou g(z) = tanh(z) (S, w = 1/k). La forme doit se voir en entier : les
+    /// deux pieds de la cloche, les deux paliers du S.
+    private static func bell(_ s: Samples, unit: CGFloat, family: Family) -> FunctionCurve? {
+        let gaussian = family == .gaussian
+        func g(_ z: Double) -> Double { gaussian ? exp(-z * z / 2) : tanh(z) }
+        func sse(_ h: Double, _ w: Double) -> Double {
+            guard abs(h) <= 0.9, w > 0.02, w < 2 else { return .infinity }
+            return linear(s, count: s.X.count) { g((s.X[$0] - h) / w) }?.sse ?? .infinity
+        }
+        var best = (h: 0.0, w: 0.3, sse: Double.infinity)
+        for h in stride(from: -0.85, through: 0.85, by: 0.1) {
+            for w in logSpace(0.04, 1.2, count: 20) {
+                let e = sse(h, w)
+                if e < best.sse { best = (h, w, e) }
+            }
+        }
+        guard best.sse.isFinite else { return nil }
+        var (h, w, e) = best
+        var dh = 0.025, dw = 0.06
+        while dh > 2e-4 {
+            var moved = false
+            for (ch, cw) in [(dh, 0.0), (-dh, 0), (0, dw), (0, -dw)] {
+                let candidate = sse(h + ch, w * exp(cw))
+                if candidate < e { h += ch; w *= exp(cw); e = candidate; moved = true }
+            }
+            if !moved { dh /= 2; dw /= 2 }
+        }
+        // Les deux pieds (à 1,5 σ) ou les deux paliers (tanh ≥ 0,9) sont tracés.
+        let reach = gaussian ? 1.5 : 1.5
+        guard (h + 1) / w >= reach, (1 - h) / w >= reach,
+              let r = linear(s, s.X.map { g(($0 - h) / w) }) else { return nil }
+        let U = Double(unit), L = s.L
+        return FunctionCurve(
+            family: family, axis: s.axis,
+            origin: s.point(t: s.tm + L * h, s: s.sm + L * r.c),
+            unit: unit, amplitude: L * r.a / U,
+            // σ (cm) pour la cloche, k (par cm) pour le S.
+            rate: gaussian ? w * L / U : U / (w * L),
+            start: (s.first - h) * L / U, end: (s.last - h) * L / U
+        )
+    }
+
+    // MARK: - Oscillation amortie
+
+    /// Y = e^(−λX)·(a·cos ωX + b·sin ωX) + c : une sinusoïde dont l'amplitude
+    /// décroît (ou croît) nettement d'un bout à l'autre.
+    private static func damped(_ s: Samples, unit: CGFloat) -> FunctionCurve? {
+        let n = s.X.count
+        func sse(_ w: Double, _ lambda: Double) -> Double {
+            linear(s, count: n) { i in
+                let x = s.X[i], e = exp(-lambda * x)
+                return (e * cos(w * x), e * sin(w * x))
+            }?.sse ?? .infinity
+        }
+        // Grille : cosinus et enveloppes calculés une fois pour toutes.
+        var best = (w: 0.0, lambda: 0.0, sse: Double.infinity)
+        let lambdas = [0.3, 0.7, 1.2, 1.9].flatMap { [$0, -$0] }
+        let envelopes = lambdas.map { lambda in s.X.map { exp(-lambda * $0) } }
+        for periods in stride(from: 0.9, through: 12, by: 0.08) {
+            let w = .pi * periods
+            let cosines = s.X.map { cos(w * $0) }, sines = s.X.map { sin(w * $0) }
+            for (lambda, envelope) in zip(lambdas, envelopes) {
+                let e = linear(s, count: n) { (envelope[$0] * cosines[$0], envelope[$0] * sines[$0]) }?.sse ?? .infinity
+                if e < best.sse { best = (w, lambda, e) }
+            }
+        }
+        guard best.sse.isFinite else { return nil }
+        var (w, lambda, e) = best
+        var dw = 0.03 * .pi, dl = 0.15
+        while dl > 1e-3 {
+            var moved = false
+            for (cw, cl) in [(dw, 0.0), (-dw, 0), (0, dl), (0, -dl)] {
+                let candidate = sse(w + cw, lambda + cl)
+                if candidate < e { w += cw; lambda += cl; e = candidate; moved = true }
+            }
+            if !moved { dw /= 2; dl /= 2 }
+        }
+        // Amortissement visible : l'amplitude change d'au moins 60 % sur le tracé.
+        let envelope = s.X.map { exp(-lambda * $0) }
+        guard abs(lambda) * 2 >= 0.47, w > 0,
+              let r = linear(s, zip(s.X, envelope).map { $1 * cos(w * $0) }, zip(s.X, envelope).map { $1 * sin(w * $0) })
+        else { return nil }
+        let R = hypot(r.a, r.b), delta = atan2(r.b, r.a)
+        let U = Double(unit), L = s.L
+        return FunctionCurve(
+            family: .damped, axis: s.axis,
+            origin: s.point(t: s.tm + L * s.first, s: s.sm + L * r.c),
+            unit: unit, amplitude: L * R / U * exp(-lambda * s.first), rate: w * U / L,
+            phase: wrapped(w * s.first - delta), damping: lambda * U / L,
+            start: 0, end: (s.last - s.first) * L / U
+        )
     }
 }

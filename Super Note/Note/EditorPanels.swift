@@ -49,7 +49,9 @@ struct LassoSelectionOverlay: View {
                     .frame(width: max(rect.width, 24), height: max(rect.height, 24))
                     .contentShape(Rectangle())
                     .gesture(
-                        DragGesture(minimumDistance: 2)
+                        // Repère global : la vue se déplace avec la sélection,
+                        // une translation mesurée dans son propre repère saccaderait.
+                        DragGesture(minimumDistance: 2, coordinateSpace: .global)
                             .onChanged { value in
                                 begin(selection.bounds)
                                 model.updateSelectionTransform(
@@ -211,7 +213,7 @@ struct LassoSelectionOverlay: View {
             .frame(width: size.width, height: size.height)
             .contentShape(Rectangle().inset(by: -14))
             .gesture(
-                DragGesture(minimumDistance: 1)
+                DragGesture(minimumDistance: 1, coordinateSpace: .global)
                     .onChanged { value in
                         let start = begin(bounds)
                         model.updateSelectionTransform(scale(start, by: value.translation, resize))

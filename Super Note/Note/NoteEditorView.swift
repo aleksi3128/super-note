@@ -284,6 +284,7 @@ struct NotePaneView: View {
     @State private var isPickingPhoto = false
     @State private var photoItem: PhotosPickerItem?
     @State private var isImportingPDF = false
+    @State private var isPlottingFunction = false
     @State private var shareItem: ShareItem?
     @State private var isExporting = false
     @State private var pageToDelete: Int?
@@ -419,6 +420,9 @@ struct NotePaneView: View {
                 )
                 return
             }
+        }
+        .sheet(isPresented: $isPlottingFunction) {
+            PlotFunctionSheet(model: model)
         }
         .sheet(item: $shareItem) { item in
             ShareSheet(items: [item.url])
@@ -735,6 +739,9 @@ struct NotePaneView: View {
                 Button { isImportingPDF = true } label: {
                     Label("Pages d'un PDF…", systemImage: "doc.richtext")
                 }
+                Button { isPlottingFunction = true } label: {
+                    Label("Tracer une fonction…", systemImage: "function")
+                }
             }
 
             Section("Pages") {
@@ -855,7 +862,8 @@ struct ImageSelectionOverlay: View {
                     .frame(width: rect.width, height: rect.height)
                     .contentShape(Rectangle())
                     .gesture(
-                        DragGesture(minimumDistance: 2)
+                        // Repère global : l'image se déplace sous le doigt.
+                        DragGesture(minimumDistance: 2, coordinateSpace: .global)
                             .onChanged { value in
                                 let start = beginIfNeeded(item.frame)
                                 let frame = start.offsetBy(dx: value.translation.width / zoom, dy: value.translation.height / zoom)
@@ -871,7 +879,7 @@ struct ImageSelectionOverlay: View {
                     .frame(width: 26, height: 26)
                     .contentShape(Circle().inset(by: -12))
                     .gesture(
-                        DragGesture(minimumDistance: 1)
+                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
                             .onChanged { value in
                                 let start = beginIfNeeded(item.frame)
                                 let aspect = start.height / max(start.width, 1)

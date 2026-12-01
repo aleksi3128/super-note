@@ -204,6 +204,8 @@ final class NoteEditorModel: NSObject, PKCanvasViewDelegate {
     @ObservationIgnored private var zoomBeforeFit: Int?
     @ObservationIgnored private var inkRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var transformStart: TransformStart?
+    /// Retire l'aperçu de la sélection une fois l'encre remise en place.
+    @ObservationIgnored private var previewClearTask: Task<Void, Never>?
     /// La note était vide à l'ouverture (et bien lue) : si elle l'est encore à
     /// la fermeture, avec son titre par défaut, son fichier est supprimé.
     @ObservationIgnored private let wasBlankAtOpen: Bool
@@ -687,7 +689,9 @@ final class NoteEditorModel: NSObject, PKCanvasViewDelegate {
             setDrawing(drawing)
             current.drawing = drawing
         }
-
+        if addedOneStroke, let tool = canvas.tool as? PKInkingTool, let stroke = canvas.drawing.strokes.last {
+            rememberPointSize(of: stroke, tool: tool)
+        }
 
         addPageIfWritingOnLastPage()
         markChanged()
@@ -1169,20 +1173,44 @@ extension NoteEditorModel {
         polygon.addLines(between: viewPolygon.map(contentPoint(fromViewPoint:)))
         polygon.closeSubpath()
 
+        // Tout ce que le lasso touche est pris, même en partie : un trait dont
+        // un point est entouré ou qui croise le lasso, une image qui le chevauche.
+        let lasso = viewPolygon.map(contentPoint(fromViewPoint:))
+        let area = polygon.boundingBoxOfPath
         let strokes = canvas.drawing.strokes
         var indices: [Int] = []
-        for (index, stroke) in strokes.enumerated() {
+        for (index, stroke) in strokes.enumerated() where stroke.renderBounds.intersects(area) {
             let points = stroke.path.map { $0.location.applying(stroke.transform) }
-            guard !points.isEmpty else { continue }
-            let step = max(1, points.count / 40)
-            let samples = stride(from: 0, to: points.count, by: step).map { points[$0] }
-            let inside = samples.filter { polygon.contains($0) }.count
-            if CGFloat(inside) >= CGFloat(samples.count) * 0.6 { indices.append(index) }
+            if Self.touches(points, polygon: polygon, lasso: lasso) { indices.append(index) }
         }
-        let imageIDs = Set(images.filter { polygon.contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) }.map(\.id))
+        let imageIDs = Set(images.filter { item in
+            let f = item.frame
+            let corners = [CGPoint(x: f.minX, y: f.minY), CGPoint(x: f.maxX, y: f.minY), CGPoint(x: f.maxX, y: f.maxY), CGPoint(x: f.minX, y: f.maxY)]
+            return f.intersects(area) && (lasso.contains(where: f.contains) || Self.touches(corners + [corners[0]], polygon: polygon, lasso: lasso))
+        }.map(\.id))
         let selection = makeSelection(strokeIndices: indices, imageIDs: imageIDs)
         lassoSelection = selection.isEmpty ? nil : selection
         if lassoSelection != nil { curveSelection = nil }
+    }
+
+    /// Une ligne brisée touche le lasso : un de ses points est dedans, ou
+    /// un de ses segments croise le contour du lasso.
+    nonisolated static func touches(_ points: [CGPoint], polygon: CGPath, lasso: [CGPoint]) -> Bool {
+        if points.contains(where: { polygon.contains($0) }) { return true }
+        guard lasso.count >= 2 else { return false }
+        let edges = zip(lasso, lasso.dropFirst() + [lasso[0]])
+        for (a, b) in zip(points, points.dropFirst()) {
+            for (c, d) in edges where segmentsIntersect(a, b, c, d) { return true }
+        }
+        return false
+    }
+
+    nonisolated private static func segmentsIntersect(_ a: CGPoint, _ b: CGPoint, _ c: CGPoint, _ d: CGPoint) -> Bool {
+        func cross(_ o: CGPoint, _ p: CGPoint, _ q: CGPoint) -> CGFloat { (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x) }
+        guard max(a.x, b.x) >= min(c.x, d.x), max(c.x, d.x) >= min(a.x, b.x),
+              max(a.y, b.y) >= min(c.y, d.y), max(c.y, d.y) >= min(a.y, b.y) else { return false }
+        let d1 = cross(c, d, a), d2 = cross(c, d, b), d3 = cross(a, b, c), d4 = cross(a, b, d)
+        return d1 * d2 <= 0 && d3 * d4 <= 0
     }
 
     func clearLassoSelection() {
@@ -1249,6 +1277,8 @@ extension NoteEditorModel {
 
     func beginSelectionTransform() {
         guard let selection = lassoSelection, transformStart == nil else { return }
+        previewClearTask?.cancel()
+        selectionPreview = nil
         let strokes = canvas.drawing.strokes
         let chosen = Set(selection.strokeIndices)
         let start = TransformStart(
@@ -1272,20 +1302,23 @@ extension NoteEditorModel {
         guard let start = transformStart else { return }
         let bounds = start.bounds.applying(transform)
         if selectionPreview != nil { selectionPreview?.bounds = bounds }
-        var updated = images
-        for index in updated.indices {
-            if let frame = start.imageFrames[updated[index].id] {
-                updated[index].frame = frame.applying(transform)
+        // Les images ne sont touchées que si la sélection en contient : les
+        // réaffecter redessine toutes celles de la note à chaque mouvement.
+        if !start.imageFrames.isEmpty {
+            var updated = images
+            for index in updated.indices {
+                if let frame = start.imageFrames[updated[index].id] {
+                    updated[index].frame = frame.applying(transform)
+                }
             }
+            images = updated
         }
-        images = updated
         lassoSelection?.bounds = bounds
     }
 
     func endSelectionTransform(_ transform: CGAffineTransform) {
         guard let start = transformStart else { return }
         transformStart = nil
-        selectionPreview = nil
         // Agrandissement uniforme : la transformation du trait suffit (l'encre
         // s'épaissit avec). Étirement : les points sont recalculés, pour que
         // l'encre ne s'aplatisse pas dans un sens.
@@ -1316,6 +1349,14 @@ extension NoteEditorModel {
             imageIDs: Set(start.imageFrames.keys)
         )
         if changed { markChanged() }
+        // PencilKit dessine l'encre remise en place un peu plus tard : l'aperçu
+        // reste jusque-là, sinon la sélection clignoterait.
+        previewClearTask?.cancel()
+        previewClearTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            self?.selectionPreview = nil
+        }
     }
 
     /// Même agrandissement en largeur et en hauteur (sans rotation).
@@ -1643,11 +1684,20 @@ extension NoteEditorModel {
     /// fins (une forme ratée ne doit pas servir de modèle aux suivantes), et
     /// on accepte l'encre « pen », que PencilKit renvoie à la relecture d'un
     /// trait monoline enregistré.
+    ///
+    /// Dans l'ordre : la taille relevée sur les traits déjà écrits avec ce
+    /// stylo (même encre, même largeur, quelle que soit la couleur) ; celle du
+    /// dernier trait écrit à la main de même encre et même couleur ; sinon
+    /// celle que PencilKit donne à cette largeur. Une forme tracée dans une
+    /// couleur pas encore utilisée garde ainsi l'épaisseur de l'écriture.
     private func referencePointSize(for tool: PKInkingTool) -> CGSize {
         let color = RGBAColor(tool.color)
         let isMonoline = tool.inkType == .monoline
         let minimumSize: CGFloat = isMonoline ? MonolineMetrics.pointSize(forThickness: 0.3) : 0
-        for stroke in canvas.drawing.strokes.reversed() {
+        if let size = Self.rememberedPointSize(for: tool), size >= minimumSize {
+            return CGSize(width: size, height: size)
+        }
+        for stroke in canvas.drawing.strokes.reversed() where !Self.isSynthetic(stroke) {
             let sameInk = stroke.ink.inkType == tool.inkType || (isMonoline && stroke.ink.inkType == .pen)
             guard sameInk, RGBAColor(stroke.ink.color).isClose(to: color) else { continue }
             let sizes = stroke.path.map(\.size.width).sorted()
@@ -1656,8 +1706,37 @@ extension NoteEditorModel {
             let size = sizes[sizes.count / 2] * max(scale, 0.01)
             if size >= minimumSize { return CGSize(width: size, height: size) }
         }
-        let size = isMonoline ? MonolineMetrics.pointSize(forThickness: Self.monolineThickness(forToolWidth: tool.width)) : tool.width
+        let size = isMonoline ? MonolineMetrics.livePointSize(forToolWidth: tool.width) : tool.width
         return CGSize(width: size, height: size)
+    }
+
+    /// Trait produit par l'app (forme, courbe) : ses points sont tous
+    /// verticaux et à pression 1, ce qu'un trait à la main n'est jamais.
+    nonisolated static func isSynthetic(_ stroke: PKStroke) -> Bool {
+        guard let first = stroke.path.first else { return false }
+        return first.altitude == .pi / 2 && first.force == 1
+    }
+
+    private static func pointSizeKey(for tool: PKInkingTool) -> String {
+        "inkPointSize.\(tool.inkType.rawValue).\(String(format: "%.3f", tool.width))"
+    }
+
+    /// Taille de point relevée sur le dernier trait écrit à la main avec ce stylo.
+    static func rememberedPointSize(for tool: PKInkingTool) -> CGFloat? {
+        let value = UserDefaults.standard.double(forKey: pointSizeKey(for: tool))
+        return value > 0 ? CGFloat(value) : nil
+    }
+
+    /// Retient la taille des points que PencilKit vient de donner à un trait
+    /// écrit à la main avec ce stylo.
+    private func rememberPointSize(of stroke: PKStroke, tool: PKInkingTool) {
+        guard !Self.isSynthetic(stroke), stroke.transform == .identity, stroke.path.count >= 3 else { return }
+        let sizes = stroke.path.map(\.size.width).sorted()
+        let size = sizes[sizes.count / 2]
+        let key = Self.pointSizeKey(for: tool)
+        if size > 0, abs(UserDefaults.standard.double(forKey: key) - Double(size)) > 1e-4 {
+            UserDefaults.standard.set(Double(size), forKey: key)
+        }
     }
 
     /// Épaisseur (en points) correspondant à une largeur d'outil monoline :
@@ -1781,15 +1860,12 @@ extension NoteEditorModel {
     func changeSelectedCurveFamily(_ family: FunctionCurve.Family) {
         guard let selection = curveSelection, selection.curve.family != family else { return }
         let points = selection.curve.points(spacing: 2)
-        guard var fit = FunctionFitter.fit(points, family: family, unit: selection.curve.unit)?.curve else { return }
+        guard var fit = FunctionFitter.fit(points, family: family, unit: selection.curve.unit)?.curve else {
+            gestureFeedback = GestureFeedback(text: "Pas de \(family.title.lowercased()) pour cette courbe", symbol: "exclamationmark.triangle")
+            return
+        }
         fit.unit = selection.curve.unit
         setSelectedCurve(fit)
-    }
-
-    func canChangeSelectedCurve(to family: FunctionCurve.Family) -> Bool {
-        guard let selection = curveSelection else { return false }
-        return family == selection.curve.family
-            || FunctionFitter.fit(selection.curve.points(spacing: 4), family: family, unit: selection.curve.unit) != nil
     }
 
     func deleteSelectedCurve() {
@@ -1820,5 +1896,74 @@ extension NoteEditorModel {
             y: (point.y + viewport.offset.y) / max(viewport.zoom, 0.01)
         )
         return selection.curve.coordinates(of: q.applying(selection.transform.inverted())).u
+    }
+}
+
+// MARK: - Tracer une fonction
+
+extension NoteEditorModel {
+    /// Trace y = f(x) pour x de `from` à `to` (en cm), origine au centre de
+    /// l'écran, 1 unité = 1 cm, avec des axes gradués si demandé. Les
+    /// morceaux séparés par une discontinuité (tan, 1/x) sont des traits
+    /// distincts, chacun modifiable. Le plus long est ensuite sélectionné.
+    @discardableResult
+    func plotFunction(_ formula: MathExpression, from: Double, to: Double, axes: Bool) -> Bool {
+        guard to > from else { return false }
+        let tool = canvas.tool as? PKInkingTool ?? PKInkingTool(.monoline, color: .black, width: 0.75)
+        let size = referencePointSize(for: tool)
+        let template = PKStroke(
+            ink: PKInk(tool.inkType, color: tool.color),
+            path: PKStrokePath(controlPoints: [PKStrokePoint(location: .zero, timeOffset: 0, size: size, opacity: 1, force: 1,
+                                                             azimuth: 0, altitude: .pi / 2)], creationDate: .now)
+        )
+        let center = visibleCenter
+        let curve = FunctionCurve(family: .expression, origin: center, amplitude: 1, formula: formula, start: from, end: to)
+        // Hauteur tracée : au plus la moitié de l'écran visible de chaque côté, et 12 cm.
+        let halfHeight = Double(canvas.bounds.height / max(canvas.zoomScale, 0.01) / 2 / curve.unit)
+        let limit = max(1, min(12, halfHeight * 0.9))
+        let pieces = curve.segments(limit: limit)
+        guard !pieces.isEmpty else { return false }
+
+        var strokes: [PKStroke] = []
+        var records: [NoteFunctionCurve] = []
+        var date = Date()
+        for piece in pieces where piece.points.count >= 2 {
+            var part = curve
+            part.start = piece.start
+            part.end = piece.end
+            guard let stroke = ShapeRecognizer.redrawn(template, as: part, creationDate: date) else { continue }
+            strokes.append(stroke)
+            records.append(NoteFunctionCurve(stroke: stroke, curve: part))
+            date = date.addingTimeInterval(1e-3)
+        }
+        guard !strokes.isEmpty else { return false }
+        var axisStrokes: [PKStroke] = []
+        if axes {
+            let values = pieces.flatMap(\.points).map { curve.coordinates(of: $0).v }
+            let low = min(values.min() ?? -1, 0) - 0.6, high = max(values.max() ?? 1, 0) + 0.6
+            let step = curve.unit
+            axisStrokes.append(ShapeRecognizer.axis(like: template, from: curve.location(u: min(from, 0) - 0.5, v: 0),
+                                                    to: curve.location(u: max(to, 0) + 0.6, v: 0), zero: center, step: step))
+            axisStrokes.append(ShapeRecognizer.axis(like: template, from: curve.location(u: 0, v: low),
+                                                    to: curve.location(u: 0, v: high), zero: center, step: step))
+        }
+        let firstCurve = canvas.drawing.strokes.count + axisStrokes.count
+        commit { snapshot in
+            snapshot.drawing = PKDrawing(strokes: snapshot.drawing.strokes + axisStrokes + strokes)
+            snapshot.curves += records
+        }
+        addPageIfWritingOnLastPage()
+        let longest = pieces.indices.max { pieces[$0].points.count < pieces[$1].points.count } ?? 0
+        selectCurve(strokeIndex: firstCurve + min(longest, strokes.count - 1))
+        return true
+    }
+
+    /// Remplace l'expression de la courbe sélectionnée (famille « fonction »).
+    func setSelectedCurveFormula(_ formula: MathExpression) {
+        guard var curve = curveSelection?.curve else { return }
+        curve.family = .expression
+        curve.formula = formula
+        curve.amplitude = 1
+        setSelectedCurve(curve)
     }
 }

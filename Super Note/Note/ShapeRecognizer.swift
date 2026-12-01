@@ -17,6 +17,7 @@ nonisolated enum ShapeRecognizer {
         case pentagon, hexagon, star
         case circle, ellipse, semicircle, closedPath, closedCurve
         case sinusoid, cubic, squareRoot, power, exponential, logarithm, hyperbola
+        case gaussian, sigmoid, damped, plotted
 
         /// Nom d'un graphe de fonction (« Parabole » pour x², etc.).
         init(_ curve: FunctionCurve) {
@@ -25,6 +26,10 @@ nonisolated enum ShapeRecognizer {
             case .exponential: self = .exponential
             case .logarithm: self = .logarithm
             case .hyperbola: self = .hyperbola
+            case .gaussian: self = .gaussian
+            case .sigmoid: self = .sigmoid
+            case .damped: self = .damped
+            case .expression: self = .plotted
             case .power:
                 switch curve.rate {
                 case 2: self = .parabola
@@ -70,6 +75,10 @@ nonisolated enum ShapeRecognizer {
             case .exponential: "Exponentielle"
             case .logarithm: "Logarithme"
             case .hyperbola: "Hyperbole"
+            case .gaussian: "Gaussienne"
+            case .sigmoid: "Sigmoïde"
+            case .damped: "Oscillation amortie"
+            case .plotted: "Fonction"
             }
         }
 
@@ -91,8 +100,8 @@ nonisolated enum ShapeRecognizer {
             case .ellipse: "oval"
             case .semicircle: "circle.bottomhalf.filled"
             case .closedPath, .closedCurve: "scribble.variable"
-            case .sinusoid: "waveform.path"
-            case .cubic, .squareRoot, .power, .exponential, .logarithm, .hyperbola: "function"
+            case .sinusoid, .damped: "waveform.path"
+            case .cubic, .squareRoot, .power, .exponential, .logarithm, .hyperbola, .gaussian, .sigmoid, .plotted: "function"
             }
         }
     }
@@ -179,6 +188,39 @@ nonisolated enum ShapeRecognizer {
         return Recognition(shape: shape, stroke: makeStroke(like: stroke, along: outline), function: outline.function)
     }
 
+    /// Axe gradué : de `a` à `b`, une graduation tous les `step` points à
+    /// partir de `zero` (repère de l'axe), une flèche au bout. Un seul trait.
+    static func axis(like template: PKStroke, from a: CGPoint, to b: CGPoint, zero: CGPoint, step: CGFloat) -> PKStroke {
+        let length = G.distance(a, b)
+        let direction = G.unit(G.sub(b, a))
+        let normal = CGPoint(x: -direction.y, y: direction.x)
+        var outline = Outline(start: a)
+        if step > 4, length > 0 {
+            // Graduations : abscisses (depuis a) des multiples de `step` comptés depuis zero.
+            let offset = G.dot(G.sub(zero, a), direction)
+            var k = ceil((0 - offset) / step)
+            while offset + k * step < length - step * 0.6 {
+                let t = offset + k * step
+                if t > 1 {
+                    let foot = G.add(a, G.mul(direction, t))
+                    outline.line(to: foot)
+                    outline.line(to: G.add(foot, G.mul(normal, 3)))
+                    outline.line(to: G.add(foot, G.mul(normal, -3)))
+                    outline.line(to: foot)
+                }
+                k += 1
+            }
+        }
+        outline.line(to: b)
+        let back = G.mul(direction, -1)
+        let head = min(9, length * 0.2)
+        outline.line(to: G.add(b, G.mul(G.direction(G.angle(of: back) + .pi / 7), head)))
+        outline.line(to: b)
+        outline.line(to: G.add(b, G.mul(G.direction(G.angle(of: back) - .pi / 7), head)))
+        let path = PKStrokePath(controlPoints: strokePoints(like: template, along: outline, sizeScale: 1), creationDate: .now)
+        return PKStroke(ink: template.ink, path: path, transform: template.transform, mask: nil)
+    }
+
     /// Le trait d'une courbe redessiné après modification de ses paramètres :
     /// même encre, même épaisseur, même transformation (la courbe est
     /// exprimée dans le repère du tracé).
@@ -201,6 +243,8 @@ nonisolated enum ShapeRecognizer {
         if let loop = closedLoop(samples, scale), let result = closedShape(loop, scale) {
             return result
         }
+        // Avant de retirer les crochets : le retour en arrière en serait un.
+        if let arrow = retracedArrow(samples, scale) { return arrow }
         return openShape(dehooked(samples, scale), nearby: nearby, scale)
     }
 
@@ -487,6 +531,9 @@ nonisolated enum ShapeRecognizer {
         // Un arc ou le graphe d'une fonction d'un seul tenant, avant de
         // chercher des coins : le sommet serré d'une parabole n'est pas un angle.
         let k = scale.window
+        // Un « > » au bout d'un trait voisin est une pointe de flèche, même
+        // s'il ressemble à une cloche étroite.
+        if let head = arrowhead(p, nearby: nearby) { return head }
         if let smooth = arcOrFunction(p, diagonal: diagonal, window: k) { return smooth }
 
         var p = p
@@ -506,7 +553,6 @@ nonisolated enum ShapeRecognizer {
         let kinds = pieces.map { classify($0, window: k, diagonal: diagonal) }
 
         if let arrow = arrow(p, scale) { return arrow }
-        if let head = arrowhead(p, nearby: nearby) { return head }
         if kinds.allSatisfy(\.isLine), pieces.count >= 2 {
             let groups = mergedCollinear(pieces)
             // Des sommets arrondis qu'une courbe lisse suit avec aussi peu de
@@ -596,15 +642,36 @@ nonisolated enum ShapeRecognizer {
         let cornered = !sharpCorners(p, corners: G.corners(p, cyclic: false, window: k), window: k).isEmpty
         // Par famille, le plus fidèle (ou sa version aux valeurs rondes),
         // s'il est vraisemblable.
+        // Ondulations et cloches ont des sommets serrés mais arrondis : au
+        // lieu du test des coins, on vérifie que ce n'est pas une ligne brisée
+        // (zigzag, chevron « < »).
         var zigzag: Bool?
+        var polylineError: CGFloat??
         let fits = FunctionFitter.bestPerFamily(FunctionFitter.fits(p)) { fit in
-            guard fit.curve.family == .sinusoid else { return isPlausible(fit, diagonal: diagonal, cornered: cornered) }
-            guard isPlausible(fit, diagonal: diagonal, cornered: false) else { return false }
-            if zigzag == nil { zigzag = isZigzag(p, window: k, diagonal: diagonal) }
-            return zigzag == false
+            if fit.curve.isOscillating {
+                guard isPlausible(fit, diagonal: diagonal, cornered: false) else { return false }
+                if zigzag == nil { zigzag = isZigzag(p, window: k, diagonal: diagonal) }
+                return zigzag == false
+            }
+            if fit.curve.family == .gaussian {
+                // Une cloche étroite et un « Λ » se ressemblent : la cloche doit
+                // suivre le trait mieux que la ligne brisée.
+                guard isPlausible(fit, diagonal: diagonal, cornered: false) else { return false }
+                if polylineError == nil { polylineError = .some(zigzagError(p, window: k, diagonal: diagonal)) }
+                guard let error = polylineError ?? nil else { return true }
+                return fit.mean < error
+            }
+            return isPlausible(fit, diagonal: diagonal, cornered: cornered)
         }
         // Le plus fidèle, un paramètre de plus devant se payer.
-        func score(_ fit: FunctionFitter.Fit) -> CGFloat { fit.mean * (1 + 0.12 * CGFloat(fit.freedom - 3)) }
+        func score(_ fit: FunctionFitter.Fit) -> CGFloat {
+            var score = fit.mean * (1 + 0.12 * CGFloat(fit.freedom - 3))
+            // Une seule bosse de sinusoïde ressemble à une cloche : à fidélité
+            // égale, la gaussienne l'emporte.
+            let curve = fit.curve
+            if curve.family == .sinusoid, abs(curve.end - curve.start) * curve.rate / (2 * .pi) < 1.25 { score *= 1.15 }
+            return score
+        }
         let best = fits.min { score($0) < score($1) }.map { (fit: $0, score: score($0)) }
         // L'arc, plus simple, est favorisé si la fonction a une courbure
         // presque constante ; pas si elle varie nettement (exponentielle…).
@@ -627,16 +694,32 @@ nonisolated enum ShapeRecognizer {
     /// Ligne brisée à coins vifs (zigzag, chevron) : une sinusoïde la
     /// suivrait, mais ses sommets arrondis trahiraient le dessin.
     private static func isZigzag(_ p: [CGPoint], window k: Int, diagonal: CGFloat) -> Bool {
-        let corners = G.corners(p, cyclic: false, window: k)
-        guard !corners.isEmpty, corners.count <= 16 else { return false }
-        let pieces = split(p, at: corners)
-        guard pieces.allSatisfy({ classify($0, window: k, diagonal: diagonal).isLine }) else { return false }
-        let groups = mergedCollinear(pieces)
-        guard groups.count >= 2, polyline(groups, points: p, diagonal: diagonal) != nil else { return false }
+        guard let error = zigzagError(p, window: k, diagonal: diagonal) else { return false }
+        _ = error
+        let groups = zigzagGroups(p, window: k, diagonal: diagonal) ?? []
         // Des sommets arrondis qu'une courbe lisse suit avec aussi peu de
         // morceaux : c'est une courbe (comme dans `openShape`).
         return groups.count < 3
             || smoothCurve(p, corners: [], closed: false, diagonal: diagonal, maxPieces: groups.count + (groups.count >= 4 ? 1 : 0)) == nil
+    }
+
+    /// Les côtés droits du trait, s'il est une ligne brisée à coins vifs.
+    private static func zigzagGroups(_ p: [CGPoint], window k: Int, diagonal: CGFloat) -> [[CGPoint]]? {
+        let corners = G.corners(p, cyclic: false, window: k)
+        guard !corners.isEmpty, corners.count <= 16 else { return nil }
+        let pieces = split(p, at: corners)
+        guard pieces.allSatisfy({ classify($0, window: k, diagonal: diagonal).isLine }) else { return nil }
+        let groups = mergedCollinear(pieces)
+        return groups.count >= 2 ? groups : nil
+    }
+
+    /// Écart moyen (points) du trait à la ligne brisée qu'il serait, ou nil
+    /// s'il n'en est pas une.
+    private static func zigzagError(_ p: [CGPoint], window k: Int, diagonal: CGFloat) -> CGFloat? {
+        guard let groups = zigzagGroups(p, window: k, diagonal: diagonal),
+              let (_, outline) = polyline(groups, points: p, diagonal: diagonal) else { return nil }
+        let vertices = outline.corners.sorted().map { outline.points[$0] }
+        return G.meanDistance(p, toPolyline: vertices, closed: false)
     }
 
     /// Le graphe suit-il le trait d'assez près pour le remplacer ?
@@ -648,13 +731,18 @@ nonisolated enum ShapeRecognizer {
         let parabola = curve.family == .power && curve.rate == 2 && curve.start * curve.end < 0
         if cornered && !parabola { return false }
         // Un virage très serré est un coin (un « L » n'est pas une hyperbole).
-        if !parabola, curve.family != .sinusoid, curve.radii.min < diagonal * 0.06 { return false }
-        if curve.family == .sinusoid {
-            // Au moins trois quarts de période, et des ondulations nettes.
-            // Une longueur d'onde d'au moins ~1 cm : en dessous, c'est de l'écriture.
+        if !parabola, !curve.isOscillating, curve.family != .gaussian, curve.radii.min < diagonal * 0.06 { return false }
+        if curve.isOscillating {
+            // Au moins trois quarts de période (une pour l'oscillation
+            // amortie), et des ondulations nettes. Une longueur d'onde d'au
+            // moins ~1 cm : en dessous, c'est de l'écriture.
             let periods = abs(curve.end - curve.start) * curve.rate / (2 * .pi)
             let wavelength = 2 * .pi / curve.rate * Double(curve.unit)
-            let height = 2 * CGFloat(abs(curve.amplitude)) * curve.unit
+            // Hauteur crête à crête moyenne (l'enveloppe change le long du tracé).
+            let envelope = curve.family == .damped
+                ? (exp(-curve.damping * curve.start) + exp(-curve.damping * curve.end)) / 2 : 1
+            let height = 2 * CGFloat(abs(curve.amplitude) * envelope) * curve.unit
+            if curve.family == .damped, periods < 1 { return false }
             return periods >= 0.75 && wavelength >= 36 && height >= max(8, diagonal * 0.04)
                 && fit.mean < height * 0.11 && fit.worst < height * 0.35
         }
@@ -824,6 +912,73 @@ nonisolated enum ShapeRecognizer {
         outline.line(to: head.0)
         outline.line(to: end)
         outline.line(to: head.1)
+        return (.arrow, outline)
+    }
+
+    /// Flèche « aller-retour » : un trait (droit ou courbe), puis un petit
+    /// retour en arrière sur lui-même. La pointe se place au demi-tour ; plus
+    /// le retour est long, plus elle est grande.
+    private static func retracedArrow(_ p: [CGPoint], _ scale: Scale) -> (Shape, Outline)? {
+        let n = p.count
+        guard n >= 12 else { return nil }
+        var cumulative: [CGFloat] = [0]
+        for i in 1..<n { cumulative.append(cumulative[i - 1] + G.distance(p[i - 1], p[i])) }
+        let total = cumulative[n - 1]
+
+        // Le demi-tour : dans la seconde moitié, le virage le plus franc,
+        // mesuré à ~14 pt de part et d'autre. La main ne repasse pas
+        // exactement sur l'aller : vu de près, c'est un U étroit.
+        func index(from i: Int, distance: CGFloat, step: Int) -> Int {
+            var j = i
+            while j + step >= 0, j + step < n, abs(cumulative[j] - cumulative[i]) < distance { j += step }
+            return j
+        }
+        var turn: (index: Int, angle: CGFloat)?
+        for r in (n / 2)..<n where total - cumulative[r] >= 8 && cumulative[r] >= 30 {
+            let before = index(from: r, distance: 14, step: -1)
+            let after = index(from: r, distance: min(14, total - cumulative[r] - 2), step: 1)
+            guard before < r, after > r else { continue }
+            let angle = G.turnAngle(p[before], p[r], p[after])
+            if angle > turn?.angle ?? 0 { turn = (r, angle) }
+        }
+        guard let turn, turn.angle > .pi * 0.75 else { return nil }
+        let r = turn.index
+        let shaftLength = cumulative[r], tailLength = total - cumulative[r]
+        guard shaftLength >= 30, tailLength >= 8, tailLength <= shaftLength * 0.5 else { return nil }
+        // Un vrai retour (pas un gribouillis), qui longe le trait de l'aller.
+        guard G.distance(p[r], p[n - 1]) > tailLength * 0.6 else { return nil }
+        var k = r
+        while k > 0 && cumulative[r] - cumulative[k] < tailLength * 1.5 + 10 { k -= 1 }
+        let section = Array(p[k...r])
+        // La main ne repasse pas exactement : l'écart toléré grandit avec le
+        // retour, et quelques points peuvent s'écarter davantage.
+        let tolerance = max(6, min(18, tailLength * 0.45))
+        var near = 0, checked = 0
+        for i in r..<n where cumulative[i] - cumulative[r] <= tailLength - 4 {
+            let d = zip(section, section.dropFirst()).map { G.distanceToSegment(p[i], $0, $1) }.min() ?? .infinity
+            guard d < tolerance * 1.6 else { return nil }
+            checked += 1
+            if d < tolerance { near += 1 }
+        }
+        guard CGFloat(near) >= CGFloat(checked) * 0.8 else { return nil }
+
+        // La tige, redessinée pour elle-même (droite, arc, courbe…).
+        let shaftPoints = dehooked(Array(p[...r]), scale)
+        let shaft: Outline?
+        if let segment = straightSegment(shaftPoints) {
+            shaft = Outline.polygon([segment.0, segment.1], closed: false)
+        } else {
+            shaft = openShape(shaftPoints, nearby: [], scale)?.1
+        }
+        guard var outline = shaft, outline.points.count >= 2 else { return nil }
+        outline.function = nil
+        let tip = outline.points[outline.points.count - 1]
+        let base = G.angle(of: backwardDirection(of: outline.points))
+        let length = min(max(tailLength, 10), 60, shaftLength * 0.4)
+        let spread: CGFloat = .pi / 6
+        outline.line(to: G.add(tip, G.mul(G.direction(base + spread), length)))
+        outline.line(to: tip)
+        outline.line(to: G.add(tip, G.mul(G.direction(base - spread), length)))
         return (.arrow, outline)
     }
 

@@ -175,3 +175,84 @@ struct FunctionCurveEditingTests {
         #expect(file.functionCurves.first?.matches(drawing.strokes[0]) == true)
     }
 }
+
+@MainActor
+struct LassoAndArrowTests {
+    private func stroke(_ points: [CGPoint]) -> PKStroke {
+        var dense: [PKStrokePoint] = []
+        for (a, b) in zip(points, points.dropFirst()) {
+            let steps = max(1, Int(hypot(b.x - a.x, b.y - a.y) / 3))
+            for k in 0..<steps {
+                let t = CGFloat(k) / CGFloat(steps)
+                dense.append(PKStrokePoint(location: CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t),
+                                           timeOffset: Double(dense.count) * 0.01, size: CGSize(width: 3, height: 3),
+                                           opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2))
+            }
+        }
+        return PKStroke(ink: PKInk(.pen, color: .black), path: PKStrokePath(controlPoints: dense, creationDate: .now))
+    }
+
+    /// Le lasso prend ce qu'il touche, même en partie.
+    @Test func lassoTakesPartiallyEnclosedInk() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "lasso-\(UUID().uuidString)")
+        let store = LibraryStore(rootURL: root.appending(path: "Notes"), trashURL: root.appending(path: "Trash"))
+        let url = try #require(store.createNote(in: store.rootURL))
+        let model = NoteEditorModel(url: url, store: store)
+        model.canvas.frame = CGRect(x: 0, y: 0, width: 800, height: 1000)
+        model.canvas.zoomScale = 1
+        model.canvas.contentOffset = .zero
+        let line = stroke([CGPoint(x: 100, y: 300), CGPoint(x: 500, y: 300)])
+        model.canvas.drawing = PKDrawing(strokes: [line])
+        model.canvasViewDrawingDidChange(model.canvas)
+        // Seul le début du trait est entouré.
+        model.selectWithLasso(viewPolygon: [CGPoint(x: 60, y: 250), CGPoint(x: 180, y: 250), CGPoint(x: 180, y: 350), CGPoint(x: 60, y: 350)])
+        #expect(model.lassoSelection?.strokeIndices == [0])
+        // Un lasso qui ne fait que croiser le trait, sans en entourer de point.
+        model.clearLassoSelection()
+        model.selectWithLasso(viewPolygon: [CGPoint(x: 300.5, y: 250), CGPoint(x: 301.5, y: 250), CGPoint(x: 301.5, y: 350), CGPoint(x: 300.5, y: 350)])
+        #expect(model.lassoSelection?.strokeIndices == [0])
+        // Un lasso à côté ne prend rien.
+        model.clearLassoSelection()
+        model.selectWithLasso(viewPolygon: [CGPoint(x: 100, y: 400), CGPoint(x: 300, y: 400), CGPoint(x: 300, y: 500)])
+        #expect(model.lassoSelection == nil)
+    }
+
+    /// Une forme tracée dans une couleur pas encore utilisée a l'épaisseur
+    /// de l'écriture faite avec le même stylo.
+    @Test func shapeInANewColorKeepsThePenThickness() throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "size-\(UUID().uuidString)")
+        let store = LibraryStore(rootURL: root.appending(path: "Notes"), trashURL: root.appending(path: "Trash"))
+        let url = try #require(store.createNote(in: store.rootURL))
+        let model = NoteEditorModel(url: url, store: store)
+        model.canvas.frame = CGRect(x: 0, y: 0, width: 800, height: 1000)
+        model.canvas.zoomScale = 1
+        model.canvas.contentOffset = .zero
+        let width: CGFloat = 0.8125
+        model.canvas.tool = PKInkingTool(.monoline, color: .blue, width: width)
+        // Écriture en bleu : PencilKit lui a donné des points de 2,9.
+        let written = (0..<20).map { i in
+            PKStrokePoint(location: CGPoint(x: 100 + CGFloat(i) * 4, y: 100), timeOffset: Double(i) * 0.01,
+                          size: CGSize(width: 2.9, height: 2.9), opacity: 1, force: 0.6, azimuth: 0, altitude: 0.9)
+        }
+        let stroke = PKStroke(ink: PKInk(.monoline, color: .blue), path: PKStrokePath(controlPoints: written, creationDate: .now))
+        model.canvas.drawing = PKDrawing(strokes: [stroke])
+        model.canvasViewDrawingDidChange(model.canvas)
+        // Même stylo, en rouge (aucun trait rouge encore) : une ligne.
+        model.canvas.tool = PKInkingTool(.monoline, color: .red, width: width)
+        #expect(model.snapShapeNow(viewPoints: (0...40).map { CGPoint(x: 100 + CGFloat($0) * 7, y: 400) }))
+        let shape = try #require(model.canvas.drawing.strokes.last)
+        #expect(abs((shape.path.first?.size.width ?? 0) - 2.9) < 0.001)
+    }
+
+    /// Un trait, puis un petit retour en arrière dessus : une flèche dont la
+    /// pointe est au demi-tour.
+    @Test func retracingTheEndOfALineMakesAnArrow() throws {
+        let result = try #require(ShapeRecognizer.recognize(stroke([CGPoint(x: 60, y: 200), CGPoint(x: 340, y: 203), CGPoint(x: 305, y: 202)])))
+        #expect(result.shape == .arrow)
+        let points = result.stroke.path.map(\.location)
+        let tip = try #require(points.max { $0.x < $1.x })
+        #expect(abs(tip.x - 340) < 4)
+        // Une ligne simple reste une ligne.
+        #expect(ShapeRecognizer.recognize(stroke([CGPoint(x: 60, y: 200), CGPoint(x: 340, y: 203)]))?.shape == .line)
+    }
+}

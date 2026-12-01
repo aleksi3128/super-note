@@ -13,10 +13,16 @@ import Foundation
 /// - puissance : v = A·|u|ⁿ, ou A·sgn(u)·|u|ⁿ si `odd` (origine au sommet) ;
 /// - exponentielle : v = A·e^(k·u) (origine sur l'asymptote, au début du tracé) ;
 /// - logarithme : v = A·ln|u| (origine au pied de l'asymptote) ;
-/// - hyperbole : v = A / u (origine au centre).
+/// - hyperbole : v = A / u (origine au centre) ;
+/// - gaussienne : v = A·e^(−u²/(2σ²)) (origine au sommet, sur l'asymptote) ;
+/// - sigmoïde : v = A·tanh(k·u) (origine au centre) ;
+/// - oscillation amortie : v = A·e^(−λu)·cos(ω·u + φ) (origine au début, axe médian) ;
+/// - fonction : v = f(u), expression tapée (`formula`).
 nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
     enum Family: String, Codable, CaseIterable, Sendable {
         case sinusoid, power, exponential, logarithm, hyperbola
+        case gaussian, sigmoid, damped
+        case expression
 
         var title: String {
             switch self {
@@ -25,8 +31,15 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
             case .exponential: "Exponentielle"
             case .logarithm: "Logarithme"
             case .hyperbola: "Hyperbole"
+            case .gaussian: "Gaussienne"
+            case .sigmoid: "Sigmoïde"
+            case .damped: "Oscillation amortie"
+            case .expression: "Fonction"
             }
         }
+
+        /// Les familles qu'on sait reconnaître dans un trait (pas l'expression tapée).
+        static var fittable: [Family] { allCases.filter { $0 != .expression } }
     }
 
     /// `horizontal` : y = f(x) ; `vertical` : x = f(y).
@@ -43,15 +56,78 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
     var unit: CGFloat = FunctionCurve.centimeter
     /// Coefficient A.
     var amplitude: Double
-    /// ω (sinusoïde), n (puissance) ou k (exponentielle).
+    /// ω (sinusoïde, oscillation), n (puissance), k (exponentielle,
+    /// sigmoïde) ou σ (gaussienne).
     var rate: Double = 1
-    /// φ (sinusoïde).
+    /// φ (sinusoïde, oscillation).
     var phase: Double = 0
     /// Puissance impaire : A·sgn(u)·|u|ⁿ.
     var odd = false
+    /// λ (oscillation amortie).
+    var damping: Double = 0
+    /// f (famille « fonction »).
+    var formula: MathExpression?
     /// Abscisses des extrémités du tracé, dans le repère local.
     var start: Double
     var end: Double
+
+    init(family: Family, axis: Axis = .horizontal, origin: CGPoint, unit: CGFloat = FunctionCurve.centimeter,
+         amplitude: Double, rate: Double = 1, phase: Double = 0, odd: Bool = false, damping: Double = 0,
+         formula: MathExpression? = nil, start: Double, end: Double) {
+        self.family = family
+        self.axis = axis
+        self.origin = origin
+        self.unit = unit
+        self.amplitude = amplitude
+        self.rate = rate
+        self.phase = phase
+        self.odd = odd
+        self.damping = damping
+        self.formula = formula
+        self.start = start
+        self.end = end
+    }
+
+    // Enregistrement : les champs ajoutés après coup sont facultatifs (les
+    // courbes déjà enregistrées se relisent), l'expression est gardée en texte.
+    private enum CodingKeys: String, CodingKey {
+        case family, axis, origin, unit, amplitude, rate, phase, odd, damping, expression, start, end
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        family = try c.decode(Family.self, forKey: .family)
+        axis = try c.decodeIfPresent(Axis.self, forKey: .axis) ?? .horizontal
+        origin = try c.decode(CGPoint.self, forKey: .origin)
+        unit = try c.decodeIfPresent(CGFloat.self, forKey: .unit) ?? Self.centimeter
+        amplitude = try c.decodeIfPresent(Double.self, forKey: .amplitude) ?? 1
+        rate = try c.decodeIfPresent(Double.self, forKey: .rate) ?? 1
+        phase = try c.decodeIfPresent(Double.self, forKey: .phase) ?? 0
+        odd = try c.decodeIfPresent(Bool.self, forKey: .odd) ?? false
+        damping = try c.decodeIfPresent(Double.self, forKey: .damping) ?? 0
+        formula = try c.decodeIfPresent(String.self, forKey: .expression).flatMap { try? MathExpression.parse($0) }
+        start = try c.decode(Double.self, forKey: .start)
+        end = try c.decode(Double.self, forKey: .end)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(family, forKey: .family)
+        try c.encode(axis, forKey: .axis)
+        try c.encode(origin, forKey: .origin)
+        try c.encode(unit, forKey: .unit)
+        try c.encode(amplitude, forKey: .amplitude)
+        try c.encode(rate, forKey: .rate)
+        try c.encode(phase, forKey: .phase)
+        try c.encode(odd, forKey: .odd)
+        try c.encode(damping, forKey: .damping)
+        try c.encodeIfPresent(formula?.preciseText, forKey: .expression)
+        try c.encode(start, forKey: .start)
+        try c.encode(end, forKey: .end)
+    }
+
+    /// Sinusoïde ou oscillation amortie (ondulations régulières).
+    var isOscillating: Bool { family == .sinusoid || family == .damped }
 
     // MARK: - Valeurs
 
@@ -72,6 +148,15 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
         case .hyperbola:
             guard u != 0 else { return nil }
             v = amplitude / u
+        case .gaussian:
+            v = amplitude * exp(-u * u / (2 * rate * rate))
+        case .sigmoid:
+            v = amplitude * tanh(rate * u)
+        case .damped:
+            v = amplitude * exp(-damping * u) * cos(rate * u + phase)
+        case .expression:
+            guard let formula else { return nil }
+            v = formula.evaluate(u)
         }
         return v.isFinite ? v : nil
     }
@@ -91,6 +176,18 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
             d = amplitude / (u == 0 ? 1e-9 : u)
         case .hyperbola:
             d = -amplitude / max(u * u, 1e-18)
+        case .gaussian:
+            d = -amplitude * u / (rate * rate) * exp(-u * u / (2 * rate * rate))
+        case .sigmoid:
+            let t = tanh(rate * u)
+            d = amplitude * rate * (1 - t * t)
+        case .damped:
+            let e = exp(-damping * u)
+            d = amplitude * e * (-damping * cos(rate * u + phase) - rate * sin(rate * u + phase))
+        case .expression:
+            let h = 1e-5 * max(1, abs(u))
+            guard let a = value(u - h), let b = value(u + h) else { return 1e9 }
+            d = (b - a) / (2 * h)
         }
         return d.isFinite ? d : 1e9
     }
@@ -134,9 +231,10 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
         guard start.isFinite, end.isFinite, abs(end - start) > 1e-3, amplitude.isFinite, rate.isFinite else { return false }
         switch family {
         case .logarithm, .hyperbola: return start * end > 0
-        case .sinusoid: return rate > 0
-        case .power: return rate > 0
+        case .sinusoid, .power, .gaussian, .damped: return rate > 0 && damping.isFinite
+        case .sigmoid: return rate != 0
         case .exponential: return true
+        case .expression: return formula != nil
         }
     }
 
@@ -160,31 +258,53 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
     }
 
     /// Points du graphe, de `start` à `end`, espacés d'environ `spacing`
-    /// points. Le tracé s'arrête là où la courbe part à l'infini.
+    /// points : le plus long morceau d'un seul tenant (voir `segments`).
     func points(spacing: CGFloat = 1.5) -> [CGPoint] {
+        segments(spacing: spacing).max { $0.points.count < $1.points.count }?.points ?? []
+    }
+
+    /// Les morceaux d'un seul tenant du graphe entre `start` et `end`, avec
+    /// leurs abscisses. La courbe est coupée là où elle n'est pas définie,
+    /// sort de ±`limit` unités, ou saute (tan, 1/x de part et d'autre de 0).
+    func segments(spacing: CGFloat = 1.5, limit: Double = 60) -> [(points: [CGPoint], start: Double, end: Double)] {
         guard isValid else { return [] }
-        let limit = 60.0 // unités (60 cm) : au-delà, on coupe.
         let steps = 4000
+        var pieces: [(dense: [CGPoint], start: Double, end: Double)] = []
         var dense: [CGPoint] = []
+        var first = start, last = start
+        var previous: Double?
+        func close() {
+            if dense.count >= 2 { pieces.append((dense, first, last)) }
+            dense = []
+        }
         for i in 0...steps {
             let u = start + (end - start) * Double(i) / Double(steps)
             guard let v = value(u), abs(v) <= limit else {
-                if dense.isEmpty { continue } else { break }
+                close()
+                previous = nil
+                continue
             }
+            // Un saut de plus d'un quart de la plage autorisée : discontinuité.
+            if let previous, abs(v - previous) > limit / 4 { close() }
+            if dense.isEmpty { first = u }
             dense.append(location(u: u, v: v))
+            last = u
+            previous = v
         }
-        guard let first = dense.first else { return [] }
-        var result = [first]
-        var travelled: CGFloat = 0
-        for (a, b) in zip(dense, dense.dropFirst()) {
-            travelled += hypot(b.x - a.x, b.y - a.y)
-            if travelled >= spacing {
-                result.append(b)
-                travelled = 0
+        close()
+        return pieces.map { piece in
+            var result = [piece.dense[0]]
+            var travelled: CGFloat = 0
+            for (a, b) in zip(piece.dense, piece.dense.dropFirst()) {
+                travelled += hypot(b.x - a.x, b.y - a.y)
+                if travelled >= spacing {
+                    result.append(b)
+                    travelled = 0
+                }
             }
+            if let end = piece.dense.last, result.last != end { result.append(end) }
+            return (result, piece.start, piece.end)
         }
-        if let last = dense.last, result.last != last { result.append(last) }
-        return result
     }
 
     // MARK: - Nom et équation
@@ -232,6 +352,15 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
             rhs = start + end > 0 ? "\(a) ln \(x)" : "\(a) ln(−\(x))"
         case .hyperbola:
             rhs = "\(a) / \(x)"
+        case .gaussian:
+            rhs = "\(a) e^(−\(x)²/\(Self.number(2 * rate * rate)))"
+        case .sigmoid:
+            rhs = "\(a) tanh(\(Self.number(rate))\(x))"
+        case .damped:
+            let decay = damping >= 0 ? "−\(Self.number(damping))" : Self.number(-damping)
+            rhs = "\(a) e^(\(decay)\(x)) cos(\(Self.affine(rate, x, phase)))"
+        case .expression:
+            rhs = formula?.text(variable: x) ?? "?"
         }
         return "\(y) = \(rhs)"
     }
@@ -289,6 +418,12 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
         case exponent
         /// |k|.
         case growth
+        /// σ, en cm.
+        case width
+        /// |k| d'une sigmoïde.
+        case steepness
+        /// |λ|.
+        case damping
 
         var id: String { rawValue }
 
@@ -299,6 +434,9 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
             case .phase: "Phase φ"
             case .exponent: "Exposant n"
             case .growth: "Taux k"
+            case .width: "Largeur σ"
+            case .steepness: "Raideur k"
+            case .damping: "Amortissement λ"
             }
         }
     }
@@ -309,6 +447,10 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
         case .power: [.amplitude, .exponent]
         case .exponential: [.amplitude, .growth]
         case .logarithm, .hyperbola: [.amplitude]
+        case .gaussian: [.amplitude, .width]
+        case .sigmoid: [.amplitude, .steepness]
+        case .damped: [.amplitude, .period, .phase, .damping]
+        case .expression: []
         }
     }
 
@@ -319,7 +461,9 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
             case .period: 2 * .pi / max(rate, 1e-9)
             case .phase: phase
             case .exponent: rate
-            case .growth: abs(rate)
+            case .growth, .steepness: abs(rate)
+            case .width: rate
+            case .damping: abs(damping)
             }
         }
         set {
@@ -328,7 +472,9 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
             case .period: rate = 2 * .pi / max(newValue, 1e-3)
             case .phase: phase = newValue
             case .exponent: rate = max(newValue, 0.05)
-            case .growth: rate = (rate < 0 ? -1 : 1) * max(abs(newValue), 1e-4)
+            case .growth, .steepness: rate = (rate < 0 ? -1 : 1) * max(abs(newValue), 1e-4)
+            case .width: rate = max(newValue, 1e-3)
+            case .damping: damping = (damping < 0 ? -1 : 1) * max(abs(newValue), 1e-4)
             }
         }
     }
@@ -339,7 +485,7 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
         switch parameter {
         case .phase: return -Double.pi...Double.pi
         case .exponent: return 0.25...6
-        case .amplitude, .period, .growth:
+        case .amplitude, .period, .growth, .width, .steepness, .damping:
             let base = max(value, 1e-3)
             return base / 4...base * 4
         }
@@ -347,7 +493,7 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
 
     /// Le curseur avance en échelle logarithmique (grandeurs positives).
     func isLogarithmic(_ parameter: Parameter) -> Bool {
-        parameter == .amplitude || parameter == .period || parameter == .growth
+        parameter != .phase && parameter != .exponent
     }
 
     /// Texte de la valeur d'un paramètre (unité comprise).
@@ -355,7 +501,9 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
         let value = self[parameter]
         switch parameter {
         case .amplitude: return Self.number(amplitude)
-        case .period: return Self.number(value) + " cm"
+        case .period, .width: return Self.number(value) + " cm"
+        case .steepness: return Self.number(rate)
+        case .damping: return Self.number(damping)
         case .phase: return Self.angle(value) + (Self.angle(value).contains("π") ? "" : " rad")
         case .exponent, .growth: return Self.number(parameter == .growth ? rate : value)
         }
@@ -382,6 +530,7 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
     /// Symétrie par rapport à l'axe des abscisses de la courbe (A → −A).
     mutating func flip() {
         amplitude = -amplitude
+        formula = formula.map { .negate($0) }
     }
 
     /// La même courbe après une transformation du tracé faite d'étirements
@@ -420,6 +569,18 @@ nonisolated struct FunctionCurve: Codable, Sendable, Equatable {
             curve.origin = curve.location(u: 0, v: -shift)
         case .hyperbola:
             curve.amplitude = amplitude * sv * su
+        case .gaussian:
+            curve.amplitude = amplitude * sv
+            curve.rate = rate * su
+        case .sigmoid:
+            curve.amplitude = amplitude * sv
+            curve.rate = rate / su
+        case .damped:
+            curve.amplitude = amplitude * sv
+            curve.rate = rate / su
+            curve.damping = damping / su
+        case .expression:
+            curve.formula = formula?.stretched(horizontally: su, vertically: sv)
         }
         return curve
     }

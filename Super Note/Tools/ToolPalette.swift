@@ -106,8 +106,12 @@ enum MonolineMetrics {
         thickness / 2 + 2
     }
 
-    /// Taille de point produite par PencilKit pour une largeur d'outil de 1.
-    static let sizePerToolWidth: CGFloat = 2.5
+    /// Taille de point que PencilKit donne aux traits monoline d'une largeur
+    /// d'outil (mesuré sur iPad : largeur 0,75 → taille 2,75, soit une
+    /// épaisseur tracée de 2 × largeur).
+    static func livePointSize(forToolWidth width: CGFloat) -> CGFloat {
+        width + 2
+    }
 
     /// Largeur d'outil PencilKit (0,5…4) pour une épaisseur choisie : 0,3 mm
     /// donne le trait le plus fin possible, chaque palier épaissit nettement.

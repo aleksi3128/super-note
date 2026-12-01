@@ -277,8 +277,10 @@ struct ShapeStrokeSizeTests {
     /// trace 2 × (taille − 2), donc la taille doit dépasser 2.
     @Test func thinnestPenShapeIsVisible() {
         let width = MonolineMetrics.toolWidth(forThickness: 0.5 * NoteLayout.pointsPerMillimeter)
-        let size = MonolineMetrics.pointSize(forThickness: NoteEditorModel.monolineThickness(forToolWidth: width))
+        let size = MonolineMetrics.livePointSize(forToolWidth: width)
         #expect(size > 2.5)
+        // Celle que PencilKit donne à l'écriture (relevée sur iPad).
+        #expect(abs(MonolineMetrics.livePointSize(forToolWidth: 0.75) - 2.75) < 0.001)
     }
 }
 
